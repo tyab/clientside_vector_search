@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Client-Side Vector Search Engine</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <h1>Client-Side Vector Search Engine</h1>
+    <p>
+      ローカルの画像フォルダから検索インデックスを構築し、類似画像検索を実行します。
+    </p>
+
+    <fieldset>
+      <legend>Phase 1: Indexing</legend>
+      <button id="index-button">
+        画像フォルダを選択してインデックスを構築・更新
+      </button>
+      <div id="index-progress-container" style="display: none">
+        <p>進捗:</p>
+        <progress id="index-progress-bar" value="0" max="100"></progress>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Phase 2: Search</legend>
+      <label for="search-input">検索する画像を選択:</label>
+      <input type="file" id="search-input" accept="image/*" />
+    </fieldset>
+
+    <hr />
+
+    <h2>ステータス</h2>
+    <pre id="status-log">ここに進捗が表示されます...</pre>
+
+    <h2>検索結果</h2>
+    <div id="results-container"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.0/dist/ort.webgpu.min.js"></script>
+    <script src="script.js"></script>
+  </body>
+</html>
