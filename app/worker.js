@@ -146,10 +146,164 @@ async function getEmbedding(file) {
   }
 }
 
+// --- K-Means Clustering ---
+
+/**
+ * Calculates the cosine similarity between two vectors.
+ */
+function cosineSimilarity(vecA, vecB) {
+  let dotProduct = 0;
+  let magA = 0;
+  let magB = 0;
+  if (!vecA || !vecB) return 0;
+  const len = Math.min(vecA.length, vecB.length);
+  for (let i = 0; i < len; i++) {
+    dotProduct += vecA[i] * vecB[i];
+    magA += vecA[i] * vecA[i];
+    magB += vecB[i] * vecB[i];
+  }
+  magA = Math.sqrt(magA);
+  magB = Math.sqrt(magB);
+  if (magA === 0 || magB === 0) {
+    return 0;
+  }
+  return dotProduct / (magA * magB);
+}
+
+/**
+ * Runs the K-Means clustering algorithm.
+ * @param {Array<Float32Array>} data - The vector data to cluster.
+ * @param {number} k - The number of clusters.
+ * @param {number} maxIterations - The maximum number of iterations.
+ * @returns {{centroids: Array<Float32Array>, assignments: Array<number>}}
+ */
+function runKMeans(data, k, maxIterations = 20) {
+  if (data.length < k) {
+    log("データ点がクラスタ数より少ないため、K-Meansを実行できません。");
+    // Handle this case gracefully, maybe by creating one cluster per data point
+    const centroids = data.map((d) => new Float32Array(d));
+    const assignments = data.map((_, i) => i);
+    return { centroids, assignments };
+  }
+
+  // 1. Initialize centroids by randomly selecting k data points
+  let centroids = [];
+  const usedIndices = new Set();
+  while (centroids.length < k) {
+    const index = Math.floor(Math.random() * data.length);
+    if (!usedIndices.has(index)) {
+      centroids.push(new Float32Array(data[index]));
+      usedIndices.add(index);
+    }
+  }
+
+  let assignments = new Array(data.length);
+  let oldAssignments = new Array(data.length);
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    log(`K-Means イテレーション: ${iter + 1}/${maxIterations}`);
+
+    // 2. Assign each data point to the closest centroid
+    let changed = false;
+    for (let i = 0; i < data.length; i++) {
+      let maxSimilarity = -Infinity;
+      let bestCluster = -1;
+      for (let j = 0; j < k; j++) {
+        const similarity = cosineSimilarity(data[i], centroids[j]);
+        if (similarity > maxSimilarity) {
+          maxSimilarity = similarity;
+          bestCluster = j;
+        }
+      }
+      if (assignments[i] !== bestCluster) {
+        changed = true;
+      }
+      assignments[i] = bestCluster;
+    }
+
+    // 3. Update centroids by calculating the mean of the assigned points
+    const newCentroids = Array.from({ length: k }, () => null);
+    const clusterCounts = new Array(k).fill(0);
+
+    for (let i = 0; i < data.length; i++) {
+      const clusterId = assignments[i];
+      if (newCentroids[clusterId] === null) {
+        newCentroids[clusterId] = new Float32Array(data[i].length);
+      }
+      for (let d = 0; d < data[i].length; d++) {
+        newCentroids[clusterId][d] += data[i][d];
+      }
+      clusterCounts[clusterId]++;
+    }
+
+    for (let j = 0; j < k; j++) {
+      if (clusterCounts[j] > 0) {
+        for (let d = 0; d < newCentroids[j].length; d++) {
+          newCentroids[j][d] /= clusterCounts[j];
+        }
+        // Normalize the new centroid
+        let mag = 0;
+        for (let d = 0; d < newCentroids[j].length; d++) {
+          mag += newCentroids[j][d] * newCentroids[j][d];
+        }
+        mag = Math.sqrt(mag);
+        if (mag > 0) {
+          for (let d = 0; d < newCentroids[j].length; d++) {
+            newCentroids[j][d] /= mag;
+          }
+        }
+        centroids[j] = newCentroids[j];
+      } else {
+        // Re-initialize centroid if cluster becomes empty
+        log(`クラスタ ${j} が空になりました。再初期化します。`);
+        const index = Math.floor(Math.random() * data.length);
+        centroids[j] = new Float32Array(data[index]);
+      }
+    }
+
+    // 4. Check for convergence
+    let assignmentsChanged = false;
+    for (let i = 0; i < assignments.length; i++) {
+      if (assignments[i] !== oldAssignments[i]) {
+        assignmentsChanged = true;
+        break;
+      }
+    }
+    if (!assignmentsChanged && iter > 0) {
+      log("セントロイドが収束しました。");
+      break;
+    }
+    oldAssignments = [...assignments];
+  }
+
+  return { centroids, assignments };
+}
+
+// --- File System Traversal ---
+/**
+ * Recursively scans a directory and yields file information.
+ * @param {FileSystemDirectoryHandle} dirHandle - The handle to the directory to scan.
+ * @param {string} currentPath - The path of the current directory relative to the root.
+ */
+async function* getFilesRecursively(dirHandle, currentPath = "") {
+  for await (const entry of dirHandle.values()) {
+    const newPath = currentPath ? `${currentPath}/${entry.name}` : entry.name;
+    if (entry.kind === "file") {
+      if (entry.name.match(/\.(jpg|jpeg|png|webp)$/i)) {
+        yield { path: newPath, fileHandle: entry };
+      }
+    } else if (entry.kind === "directory") {
+      yield* getFilesRecursively(entry, newPath);
+    }
+  }
+}
+
 // --- Main Message Handler ---
 self.onmessage = async (event) => {
   if (event.data.type === "start-indexing") {
     const { dirHandle } = event.data;
+    const K = 1024; // Number of clusters for K-Means
+
     log("インデックス作成処理をワーカーで開始します。");
 
     try {
@@ -157,61 +311,88 @@ self.onmessage = async (event) => {
       await loadModel();
 
       log("古いインデックスをクリアしています...");
-      const txClear = db.transaction("vectors", "readwrite");
-      const storeClear = txClear.objectStore("vectors");
-      storeClear.clear();
+      const txClear = db.transaction(["vectors", "centroids"], "readwrite");
+      await Promise.all([
+        txClear.objectStore("vectors").clear(),
+        txClear.objectStore("centroids").clear(),
+      ]);
       await txClear.done;
       log("インデックスのクリアが完了しました。");
 
-      log("ディレクトリ内のファイルの処理を開始します...");
-      let processedCount = 0;
-      let fileCount = 0;
-
-      // First, count the files to provide progress
-      for await (const entry of dirHandle.values()) {
-        if (
-          entry.kind === "file" &&
-          entry.name.match(/\.(jpg|jpeg|png|webp)$/i)
-        ) {
-          fileCount++;
-        }
+      // 1. Recursively scan all files and get their embeddings
+      log("ディレクトリをスキャンして全ファイルのベクトルを計算します...");
+      const allFiles = [];
+      for await (const fileInfo of getFilesRecursively(dirHandle)) {
+        allFiles.push(fileInfo);
       }
+      const fileCount = allFiles.length;
       log(`${fileCount}個の画像ファイルを検出しました。`);
-      postMessage({ type: "progress", total: fileCount });
+      postMessage({ type: "progress", total: fileCount, current: 0 });
 
-      for await (const entry of dirHandle.values()) {
-        if (
-          entry.kind !== "file" ||
-          !entry.name.match(/\.(jpg|jpeg|png|webp)$/i)
-        ) {
-          continue;
+      const allEmbeddings = [];
+      const allFilePaths = [];
+      for (let i = 0; i < allFiles.length; i++) {
+        const { path, fileHandle } = allFiles[i];
+        try {
+          const file = await fileHandle.getFile();
+          log(`ベクトルを計算中 (${i + 1}/${fileCount}): ${path}`);
+          const embedding = await getEmbedding(file);
+          if (embedding) {
+            allEmbeddings.push(embedding);
+            allFilePaths.push(path);
+          }
+        } catch (fileError) {
+          log(`ファイル処理中にエラー: ${path} - ${fileError.message}`);
         }
+        postMessage({ type: "progress", current: i + 1 });
+      }
 
-        const file = await entry.getFile();
-        log(`ファイルを処理中: ${file.name}`);
-        const embedding = await getEmbedding(file);
-
-        if (embedding) {
-          const txVec = db.transaction("vectors", "readwrite");
-          const storeVec = txVec.objectStore("vectors");
-          storeVec.add({ fileName: file.name, embedding: embedding });
-          await txVec.done;
-          log(`ベクトルの処理と保存に成功: ${file.name}`);
-        }
-        processedCount++;
+      if (allEmbeddings.length < K) {
+        log(
+          "クラスタリングを実行するにはベクトルが少なすぎます。処理を中断します。"
+        );
         postMessage({
-          type: "progress",
-          current: processedCount,
-          total: fileCount,
+          type: "error",
+          message: "画像が少なすぎるため、階層インデックスを作成できません。",
+        });
+        return;
+      }
+
+      // 2. Run K-Means clustering
+      log("K-Meansクラスタリングを開始します...");
+      const { centroids, assignments } = runKMeans(allEmbeddings, K);
+      log("K-Meansクラスタリングが完了しました。");
+
+      // 3. Save centroids to IndexedDB
+      log("セントロイドをデータベースに保存しています...");
+      const txCentroids = db.transaction("centroids", "readwrite");
+      const centroidStore = txCentroids.objectStore("centroids");
+      for (let i = 0; i < centroids.length; i++) {
+        centroidStore.put({ id: i, centroid: centroids[i] });
+      }
+      await txCentroids.done;
+      log(`${centroids.length}個のセントロイドを保存しました。`);
+
+      // 4. Save vectors with their cluster assignments to IndexedDB
+      log("ベクトルとクラスタ割り当てをデータベースに保存しています...");
+      const txVectors = db.transaction("vectors", "readwrite");
+      const vectorStore = txVectors.objectStore("vectors");
+      for (let i = 0; i < allFilePaths.length; i++) {
+        vectorStore.add({
+          filePath: allFilePaths[i],
+          embedding: allEmbeddings[i],
+          clusterId: assignments[i],
         });
       }
+      await txVectors.done;
+      log(`${allFilePaths.length}個のベクトルを保存しました。`);
 
       log(
-        `インデックス作成完了。${processedCount}個のファイルを処理しました。`
+        `インデックス作成完了。${allFilePaths.length}個のファイルを処理しました。`
       );
-      postMessage({ type: "indexing-complete", count: processedCount });
+      postMessage({ type: "indexing-complete", count: allFilePaths.length });
     } catch (err) {
-      log(`インデックス作成中にエラーが発生しました: ${err.message}`);
+      log(`インデックス作成中に致命的なエラーが発生しました: ${err.message}`);
       console.error(err);
       postMessage({ type: "error", message: err.message });
     }

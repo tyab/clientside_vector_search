@@ -14,7 +14,7 @@ let worker;
 // --- IndexedDB ---
 let db;
 const DB_NAME = "VectorSearchDB";
-const DB_VERSION = 1;
+const DB_VERSION = 2; // Incremented version to trigger onupgradeneeded
 
 // --- ONNX Model & Session ---
 let session;
@@ -51,18 +51,45 @@ async function initDB() {
     request.onupgradeneeded = (event) => {
       log("データベースをアップグレードします。");
       const tempDb = event.target.result;
+      const transaction = event.target.transaction;
+
+      // configストアがなければ作成（新規インストール時）
       if (!tempDb.objectStoreNames.contains("config")) {
         log('"config"オブジェクトストアを作成します。');
         tempDb.createObjectStore("config");
       }
-      if (!tempDb.objectStoreNames.contains("vectors")) {
+
+      // centroidsストアがなければ作成
+      if (!tempDb.objectStoreNames.contains("centroids")) {
+        log('"centroids"オブジェクトストアを作成します。');
+        // id: 0-1023, centroid: a float array
+        tempDb.createObjectStore("centroids", { keyPath: "id" });
+      }
+
+      // vectorsストアを作成または更新
+      let vectorStore;
+      if (tempDb.objectStoreNames.contains("vectors")) {
+        log('"vectors"オブジェクトストアを更新します。');
+        vectorStore = transaction.objectStore("vectors");
+        if (vectorStore.indexNames.contains("fileName")) {
+          vectorStore.deleteIndex("fileName");
+          log("古い'fileName'インデックスを削除しました。");
+        }
+      } else {
         log('"vectors"オブジェクトストアを作成します。');
-        const vectorStore = tempDb.createObjectStore("vectors", {
+        vectorStore = tempDb.createObjectStore("vectors", {
           keyPath: "id",
           autoIncrement: true,
         });
-        // To allow searching by fileName, which might be useful later
-        vectorStore.createIndex("fileName", "fileName", { unique: true });
+      }
+
+      if (!vectorStore.indexNames.contains("filePath")) {
+        log("新しい'filePath'インデックスを作成します。");
+        vectorStore.createIndex("filePath", "filePath", { unique: true });
+      }
+      if (!vectorStore.indexNames.contains("clusterId")) {
+        log("新しい'clusterId'インデックスを作成します。");
+        vectorStore.createIndex("clusterId", "clusterId", { unique: false });
       }
     };
   });
@@ -258,6 +285,26 @@ function cosineSimilarity(vecA, vecB) {
 }
 
 /**
+ * Traverses a directory structure to get a file handle from a relative path.
+ * @param {FileSystemDirectoryHandle} rootDirHandle - The root directory.
+ * @param {string} path - The relative path to the file (e.g., 'subdir/image.png').
+ * @returns {Promise<FileSystemFileHandle|null>}
+ */
+async function getFileHandleByPath(rootDirHandle, path) {
+  const parts = path.split("/");
+  let currentHandle = rootDirHandle;
+  try {
+    for (let i = 0; i < parts.length - 1; i++) {
+      currentHandle = await currentHandle.getDirectoryHandle(parts[i]);
+    }
+    return await currentHandle.getFileHandle(parts[parts.length - 1]);
+  } catch (err) {
+    console.error(`Error getting file handle for path: ${path}`, err);
+    return null;
+  }
+}
+
+/**
  * Displays the search results in the DOM.
  */
 async function displayResults(results) {
@@ -284,7 +331,13 @@ async function displayResults(results) {
 
   for (const result of results) {
     try {
-      const fileHandle = await dirHandle.getFileHandle(result.fileName);
+      // Use the new helper function to get file handle from relative path
+      const fileHandle = await getFileHandleByPath(dirHandle, result.filePath);
+      if (!fileHandle) {
+        log(`ファイルハンドルが見つかりません: ${result.filePath}`);
+        continue;
+      }
+
       const file = await fileHandle.getFile();
       const url = URL.createObjectURL(file);
 
@@ -296,7 +349,7 @@ async function displayResults(results) {
       img.width = modelInputSize;
 
       const p = document.createElement("p");
-      p.textContent = `${result.fileName} (類似度: ${result.similarity.toFixed(
+      p.textContent = `${result.filePath} (類似度: ${result.similarity.toFixed(
         4
       )})`;
 
@@ -304,7 +357,7 @@ async function displayResults(results) {
       resultEl.appendChild(p);
       resultsContainer.appendChild(resultEl);
     } catch (err) {
-      log(`結果の画像表示中にエラー: ${result.fileName} - ${err.message}`);
+      log(`結果の画像表示中にエラー: ${result.filePath} - ${err.message}`);
       console.error(err);
     }
   }
@@ -352,37 +405,68 @@ searchInput.addEventListener("change", async (event) => {
   resultsContainer.innerHTML = "";
 
   const queryEmbedding = await getEmbedding(file);
+  if (!queryEmbedding) return;
 
-  if (queryEmbedding) {
-    log(`ベクトル計算完了。次元数: ${queryEmbedding.length}`);
-    log("データベース内のベクトルとの類似度を計算しています...");
+  log(`ベクトル計算完了。次元数: ${queryEmbedding.length}`);
+  log("最適な検索クラスタを特定しています...");
 
-    const tx = db.transaction("vectors", "readonly");
-    const store = tx.objectStore("vectors");
-    const allVectors = await new Promise((resolve, reject) => {
-      const req = store.getAll();
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+  const tx = db.transaction(["centroids", "vectors"], "readonly");
 
-    if (allVectors.length === 0) {
-      log(
-        "インデックスにベクトルがありません。先にインデックスを構築してください。"
-      );
-      return;
-    }
+  // 1. Find the closest centroid (L1 search)
+  const centroidStore = tx.objectStore("centroids");
+  const allCentroids = await new Promise((resolve, reject) => {
+    const req = centroidStore.getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
 
-    const results = [];
-    for (const item of allVectors) {
-      const similarity = cosineSimilarity(queryEmbedding, item.embedding);
-      results.push({ fileName: item.fileName, similarity: similarity });
-    }
-
-    results.sort((a, b) => b.similarity - a.similarity);
-    log(`検索完了。${results.length}件のアイテムと比較しました。`);
-
-    await displayResults(results.slice(0, 10)); // Show top 10
+  if (allCentroids.length === 0) {
+    log(
+      "エラー: セントロイドが見つかりません。先にインデックスを構築してください。"
+    );
+    return;
   }
+
+  let bestClusterId = -1;
+  let maxSimilarity = -Infinity;
+  for (const centroid of allCentroids) {
+    const similarity = cosineSimilarity(queryEmbedding, centroid.centroid);
+    if (similarity > maxSimilarity) {
+      maxSimilarity = similarity;
+      bestClusterId = centroid.id;
+    }
+  }
+  log(`最も近いクラスタが見つかりました: ID ${bestClusterId}`);
+
+  // 2. Search within that cluster (L2 search)
+  log(`クラスタ ${bestClusterId} 内で類似画像を検索しています...`);
+  const vectorStore = tx.objectStore("vectors");
+  const clusterIndex = vectorStore.index("clusterId");
+  const vectorsInCluster = await new Promise((resolve, reject) => {
+    // Use a key range to get all vectors with the matching clusterId
+    const req = clusterIndex.getAll(IDBKeyRange.only(bestClusterId));
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+
+  if (vectorsInCluster.length === 0) {
+    log("このクラスタには画像が見つかりませんでした。");
+    resultsContainer.textContent = "類似する画像は見つかりませんでした。";
+    return;
+  }
+
+  const results = [];
+  for (const item of vectorsInCluster) {
+    const similarity = cosineSimilarity(queryEmbedding, item.embedding);
+    results.push({ filePath: item.filePath, similarity: similarity });
+  }
+
+  results.sort((a, b) => b.similarity - a.similarity);
+  log(
+    `検索完了。${allCentroids.length}個のクラスタと${vectorsInCluster.length}個のアイテムを比較しました。`
+  );
+
+  await displayResults(results.slice(0, 10)); // Show top 10
 });
 
 // --- Utility Functions ---
