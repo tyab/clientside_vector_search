@@ -408,65 +408,86 @@ searchInput.addEventListener("change", async (event) => {
   if (!queryEmbedding) return;
 
   log(`ベクトル計算完了。次元数: ${queryEmbedding.length}`);
-  log("最適な検索クラスタを特定しています...");
+  log("検索モードを確認しています...");
 
   const tx = db.transaction(["centroids", "vectors"], "readonly");
-
-  // 1. Find the closest centroid (L1 search)
   const centroidStore = tx.objectStore("centroids");
-  const allCentroids = await new Promise((resolve, reject) => {
-    const req = centroidStore.getAll();
+  const vectorStore = tx.objectStore("vectors");
+
+  const centroidCount = await new Promise((resolve, reject) => {
+    const req = centroidStore.count();
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 
-  if (allCentroids.length === 0) {
-    log(
-      "エラー: セントロイドが見つかりません。先にインデックスを構築してください。"
-    );
-    return;
-  }
+  let results = [];
 
-  let bestClusterId = -1;
-  let maxSimilarity = -Infinity;
-  for (const centroid of allCentroids) {
-    const similarity = cosineSimilarity(queryEmbedding, centroid.centroid);
-    if (similarity > maxSimilarity) {
-      maxSimilarity = similarity;
-      bestClusterId = centroid.id;
+  if (centroidCount > 0) {
+    // --- Hierarchical Search Path ---
+    log("階層インデックスを検出しました。高速検索を実行します。");
+
+    const allCentroids = await new Promise((resolve, reject) => {
+      const req = centroidStore.getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    let bestClusterId = -1;
+    let maxSimilarity = -Infinity;
+    for (const centroid of allCentroids) {
+      const similarity = cosineSimilarity(queryEmbedding, centroid.centroid);
+      if (similarity > maxSimilarity) {
+        maxSimilarity = similarity;
+        bestClusterId = centroid.id;
+      }
+    }
+    log(`最も近いクラスタが見つかりました: ID ${bestClusterId}`);
+
+    const clusterIndex = vectorStore.index("clusterId");
+    const vectorsInCluster = await new Promise((resolve, reject) => {
+      const req = clusterIndex.getAll(IDBKeyRange.only(bestClusterId));
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    if (vectorsInCluster.length === 0) {
+      log("このクラスタには画像が見つかりませんでした。");
+    } else {
+      for (const item of vectorsInCluster) {
+        const similarity = cosineSimilarity(queryEmbedding, item.embedding);
+        results.push({ filePath: item.filePath, similarity: similarity });
+      }
+      log(
+        `検索完了。${allCentroids.length}個のクラスタと${vectorsInCluster.length}個のアイテムを比較しました。`
+      );
+    }
+  } else {
+    // --- Linear Search Path (Fallback) ---
+    log("線形インデックスを検出しました。総当たり検索を実行します。");
+
+    const allVectors = await new Promise((resolve, reject) => {
+      const req = vectorStore.getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    if (allVectors.length === 0) {
+      log("インデックスにベクトルがありません。");
+    } else {
+      for (const item of allVectors) {
+        const similarity = cosineSimilarity(queryEmbedding, item.embedding);
+        results.push({ filePath: item.filePath, similarity: similarity });
+      }
+      log(`検索完了。${allVectors.length}個のアイテムと比較しました。`);
     }
   }
-  log(`最も近いクラスタが見つかりました: ID ${bestClusterId}`);
 
-  // 2. Search within that cluster (L2 search)
-  log(`クラスタ ${bestClusterId} 内で類似画像を検索しています...`);
-  const vectorStore = tx.objectStore("vectors");
-  const clusterIndex = vectorStore.index("clusterId");
-  const vectorsInCluster = await new Promise((resolve, reject) => {
-    // Use a key range to get all vectors with the matching clusterId
-    const req = clusterIndex.getAll(IDBKeyRange.only(bestClusterId));
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-
-  if (vectorsInCluster.length === 0) {
-    log("このクラスタには画像が見つかりませんでした。");
+  if (results.length > 0) {
+    results.sort((a, b) => b.similarity - a.similarity);
+    await displayResults(results.slice(0, 10)); // Show top 10
+  } else {
     resultsContainer.textContent = "類似する画像は見つかりませんでした。";
-    return;
   }
-
-  const results = [];
-  for (const item of vectorsInCluster) {
-    const similarity = cosineSimilarity(queryEmbedding, item.embedding);
-    results.push({ filePath: item.filePath, similarity: similarity });
-  }
-
-  results.sort((a, b) => b.similarity - a.similarity);
-  log(
-    `検索完了。${allCentroids.length}個のクラスタと${vectorsInCluster.length}個のアイテムを比較しました。`
-  );
-
-  await displayResults(results.slice(0, 10)); // Show top 10
 });
 
 // --- Utility Functions ---

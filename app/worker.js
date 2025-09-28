@@ -348,44 +348,56 @@ self.onmessage = async (event) => {
       }
 
       if (allEmbeddings.length < K) {
+        // --- Linear Indexing Path (Small Dataset) ---
         log(
-          "クラスタリングを実行するにはベクトルが少なすぎます。処理を中断します。"
+          `画像が${K}個未満のため、線形検索モードでインデックスを作成します。`
         );
-        postMessage({
-          type: "error",
-          message: "画像が少なすぎるため、階層インデックスを作成できません。",
-        });
-        return;
-      }
 
-      // 2. Run K-Means clustering
-      log("K-Meansクラスタリングを開始します...");
-      const { centroids, assignments } = runKMeans(allEmbeddings, K);
-      log("K-Meansクラスタリングが完了しました。");
+        // Save vectors without cluster assignments
+        log("ベクトルをデータベースに保存しています...");
+        const txVectors = db.transaction("vectors", "readwrite");
+        const vectorStore = txVectors.objectStore("vectors");
+        for (let i = 0; i < allFilePaths.length; i++) {
+          vectorStore.add({
+            filePath: allFilePaths[i],
+            embedding: allEmbeddings[i],
+            // clusterId is intentionally omitted for linear search
+          });
+        }
+        await txVectors.done;
+        log(`${allFilePaths.length}個のベクトルを保存しました。`);
+      } else {
+        // --- Hierarchical Indexing Path (Large Dataset) ---
 
-      // 3. Save centroids to IndexedDB
-      log("セントロイドをデータベースに保存しています...");
-      const txCentroids = db.transaction("centroids", "readwrite");
-      const centroidStore = txCentroids.objectStore("centroids");
-      for (let i = 0; i < centroids.length; i++) {
-        centroidStore.put({ id: i, centroid: centroids[i] });
-      }
-      await txCentroids.done;
-      log(`${centroids.length}個のセントロイドを保存しました。`);
+        // 2. Run K-Means clustering
+        log("K-Meansクラスタリングを開始します...");
+        const { centroids, assignments } = runKMeans(allEmbeddings, K);
+        log("K-Meansクラスタリングが完了しました。");
 
-      // 4. Save vectors with their cluster assignments to IndexedDB
-      log("ベクトルとクラスタ割り当てをデータベースに保存しています...");
-      const txVectors = db.transaction("vectors", "readwrite");
-      const vectorStore = txVectors.objectStore("vectors");
-      for (let i = 0; i < allFilePaths.length; i++) {
-        vectorStore.add({
-          filePath: allFilePaths[i],
-          embedding: allEmbeddings[i],
-          clusterId: assignments[i],
-        });
+        // 3. Save centroids to IndexedDB
+        log("セントロイドをデータベースに保存しています...");
+        const txCentroids = db.transaction("centroids", "readwrite");
+        const centroidStore = txCentroids.objectStore("centroids");
+        for (let i = 0; i < centroids.length; i++) {
+          centroidStore.put({ id: i, centroid: centroids[i] });
+        }
+        await txCentroids.done;
+        log(`${centroids.length}個のセントロイドを保存しました。`);
+
+        // 4. Save vectors with their cluster assignments to IndexedDB
+        log("ベクトルとクラスタ割り当てをデータベースに保存しています...");
+        const txVectors = db.transaction("vectors", "readwrite");
+        const vectorStore = txVectors.objectStore("vectors");
+        for (let i = 0; i < allFilePaths.length; i++) {
+          vectorStore.add({
+            filePath: allFilePaths[i],
+            embedding: allEmbeddings[i],
+            clusterId: assignments[i],
+          });
+        }
+        await txVectors.done;
+        log(`${allFilePaths.length}個のベクトルを保存しました。`);
       }
-      await txVectors.done;
-      log(`${allFilePaths.length}個のベクトルを保存しました。`);
 
       log(
         `インデックス作成完了。${allFilePaths.length}個のファイルを処理しました。`
