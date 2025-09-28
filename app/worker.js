@@ -25,7 +25,7 @@ const modelInputSize = 224;
 const mean = [0.485, 0.456, 0.406];
 const std = [0.229, 0.224, 0.225];
 const DB_NAME = "VectorSearchDB";
-const DB_VERSION = 1;
+const DB_VERSION = 2; // Sync with main thread's DB version
 
 // --- Logging ---
 function log(message) {
@@ -392,9 +392,12 @@ self.onmessage = async (event) => {
       );
       postMessage({ type: "indexing-complete", count: allFilePaths.length });
     } catch (err) {
-      log(`インデックス作成中に致命的なエラーが発生しました: ${err.message}`);
-      console.error(err);
-      postMessage({ type: "error", message: err.message });
+      // Ensure that any kind of thrown value is handled.
+      const errorMessage =
+        err instanceof Error ? err.message : String(err || "An unknown error occurred.");
+      log(`インデックス作成中に致命的なエラーが発生しました: ${errorMessage}`);
+      console.error("An error occurred in the worker:", err);
+      postMessage({ type: "error", message: errorMessage });
     }
   }
 };
