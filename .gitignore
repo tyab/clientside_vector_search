@@ -1,4 +1,2 @@
-.DS_Store
-*.onnx
-images
-models
+# Ignore generated test data
+testdata/
