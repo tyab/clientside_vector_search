@@ -324,7 +324,7 @@ async function executeSearch(queryVector) {
     workerPromises.push(promise);
 
     const offset = i * vectorsPerWorker;
-    const count = vectorsPerWorker;
+    const count = Math.min(vectorsPerWorker, totalVectors - offset);
 
     log(`ワーカー ${i} にオフセット ${offset}, ${count}件を割り当てます`);
     worker.postMessage({
