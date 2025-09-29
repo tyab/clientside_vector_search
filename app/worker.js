@@ -171,20 +171,15 @@ function cosineSimilarity(vecA, vecB) {
 }
 
 /**
- * Runs the K-Means clustering algorithm.
+ * Runs the Mini-Batch K-Means clustering algorithm for performance.
  * @param {Array<Float32Array>} data - The vector data to cluster.
  * @param {number} k - The number of clusters.
- * @param {number} maxIterations - The maximum number of iterations.
+ * @param {number} batchSize - The size of each mini-batch.
+ * @param {number} maxIterations - The maximum number of iterations over the data.
  * @returns {{centroids: Array<Float32Array>, assignments: Array<number>}}
  */
-function runKMeans(data, k, maxIterations = 20) {
-  if (data.length < k) {
-    log("データ点がクラスタ数より少ないため、K-Meansを実行できません。");
-    // Handle this case gracefully, maybe by creating one cluster per data point
-    const centroids = data.map((d) => new Float32Array(d));
-    const assignments = data.map((_, i) => i);
-    return { centroids, assignments };
-  }
+function runMiniBatchKMeans(data, k, batchSize = 1024, maxIterations = 10) {
+  log("Mini-Batch K-Means を開始します...");
 
   // 1. Initialize centroids by randomly selecting k data points
   let centroids = [];
@@ -197,83 +192,92 @@ function runKMeans(data, k, maxIterations = 20) {
     }
   }
 
-  let assignments = new Array(data.length);
-  let oldAssignments = new Array(data.length);
+  const clusterCounts = new Array(k).fill(0);
+  const totalIterations = Math.ceil(data.length / batchSize) * maxIterations;
+  let currentIteration = 0;
 
+  // 2. Iterate and update centroids with mini-batches
   for (let iter = 0; iter < maxIterations; iter++) {
-    log(`K-Means イテレーション: ${iter + 1}/${maxIterations}`);
+    log(`K-Means エポック: ${iter + 1}/${maxIterations}`);
+    const dataIndices = Array.from(data.keys()).sort(() => 0.5 - Math.random()); // Shuffle data
 
-    // 2. Assign each data point to the closest centroid
-    let changed = false;
-    for (let i = 0; i < data.length; i++) {
-      let maxSimilarity = -Infinity;
-      let bestCluster = -1;
-      for (let j = 0; j < k; j++) {
-        const similarity = cosineSimilarity(data[i], centroids[j]);
-        if (similarity > maxSimilarity) {
-          maxSimilarity = similarity;
-          bestCluster = j;
-        }
-      }
-      if (assignments[i] !== bestCluster) {
-        changed = true;
-      }
-      assignments[i] = bestCluster;
-    }
+    for (let i = 0; i < data.length; i += batchSize) {
+      const batchEnd = Math.min(i + batchSize, data.length);
+      const miniBatchIndices = dataIndices.slice(i, batchEnd);
 
-    // 3. Update centroids by calculating the mean of the assigned points
-    const newCentroids = Array.from({ length: k }, () => null);
-    const clusterCounts = new Array(k).fill(0);
-
-    for (let i = 0; i < data.length; i++) {
-      const clusterId = assignments[i];
-      if (newCentroids[clusterId] === null) {
-        newCentroids[clusterId] = new Float32Array(data[i].length);
+      currentIteration++;
+      if (currentIteration % 20 === 0) {
+        log(
+          `Mini-Batch K-Means イテレーション: ${currentIteration}/${totalIterations}`
+        );
       }
-      for (let d = 0; d < data[i].length; d++) {
-        newCentroids[clusterId][d] += data[i][d];
-      }
-      clusterCounts[clusterId]++;
-    }
 
-    for (let j = 0; j < k; j++) {
-      if (clusterCounts[j] > 0) {
-        for (let d = 0; d < newCentroids[j].length; d++) {
-          newCentroids[j][d] /= clusterCounts[j];
-        }
-        // Normalize the new centroid
-        let mag = 0;
-        for (let d = 0; d < newCentroids[j].length; d++) {
-          mag += newCentroids[j][d] * newCentroids[j][d];
-        }
-        mag = Math.sqrt(mag);
-        if (mag > 0) {
-          for (let d = 0; d < newCentroids[j].length; d++) {
-            newCentroids[j][d] /= mag;
+      const centroidUpdates = Array.from({ length: k }, () => []);
+
+      // Assign points in mini-batch to nearest centroid
+      for (const index of miniBatchIndices) {
+        const point = data[index];
+        let maxSimilarity = -Infinity;
+        let bestCluster = -1;
+        for (let j = 0; j < k; j++) {
+          const similarity = cosineSimilarity(point, centroids[j]);
+          if (similarity > maxSimilarity) {
+            maxSimilarity = similarity;
+            bestCluster = j;
           }
         }
-        centroids[j] = newCentroids[j];
-      } else {
-        // Re-initialize centroid if cluster becomes empty
-        log(`クラスタ ${j} が空になりました。再初期化します。`);
-        const index = Math.floor(Math.random() * data.length);
-        centroids[j] = new Float32Array(data[index]);
+        if (bestCluster !== -1) {
+          centroidUpdates[bestCluster].push(point);
+        }
       }
-    }
 
-    // 4. Check for convergence
-    let assignmentsChanged = false;
-    for (let i = 0; i < assignments.length; i++) {
-      if (assignments[i] !== oldAssignments[i]) {
-        assignmentsChanged = true;
-        break;
+      // Update centroids using the online update rule
+      for (let j = 0; j < k; j++) {
+        if (centroidUpdates[j].length > 0) {
+          for (const point of centroidUpdates[j]) {
+            clusterCounts[j]++;
+            const learningRate = 1 / (clusterCounts[j] + 10); // Add smoothing
+
+            // Update centroid: c_new = (1 - learningRate) * c_old + learningRate * point
+            for (let d = 0; d < centroids[j].length; d++) {
+              centroids[j][d] =
+                (1 - learningRate) * centroids[j][d] + learningRate * point[d];
+            }
+          }
+        }
       }
     }
-    if (!assignmentsChanged && iter > 0) {
-      log("セントロイドが収束しました。");
-      break;
+  }
+
+  // Normalize all centroids after the final iteration
+  for (let j = 0; j < k; j++) {
+    let mag = 0;
+    for (let d = 0; d < centroids[j].length; d++) {
+      mag += centroids[j][d] * centroids[j][d];
     }
-    oldAssignments = [...assignments];
+    mag = Math.sqrt(mag);
+    if (mag > 0) {
+      for (let d = 0; d < centroids[j][d]; d++) {
+        centroids[j][d] /= mag;
+      }
+    }
+  }
+
+  log("クラスタリング完了。最終的な割り当てを計算しています...");
+
+  // 3. Final assignment of all data points to the final centroids
+  const assignments = new Array(data.length);
+  for (let i = 0; i < data.length; i++) {
+    let maxSimilarity = -Infinity;
+    let bestCluster = -1;
+    for (let j = 0; j < k; j++) {
+      const similarity = cosineSimilarity(data[i], centroids[j]);
+      if (similarity > maxSimilarity) {
+        maxSimilarity = similarity;
+        bestCluster = j;
+      }
+    }
+    assignments[i] = bestCluster;
   }
 
   return { centroids, assignments };
@@ -371,7 +375,7 @@ self.onmessage = async (event) => {
 
         // 2. Run K-Means clustering
         log("K-Meansクラスタリングを開始します...");
-        const { centroids, assignments } = runKMeans(allEmbeddings, K);
+        const { centroids, assignments } = runMiniBatchKMeans(allEmbeddings, K);
         log("K-Meansクラスタリングが完了しました。");
 
         // 3. Save centroids to IndexedDB
