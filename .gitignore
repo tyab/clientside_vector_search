@@ -1,4 +1,8 @@
+# Ignore generated test data
+testdata/
+images/
+models/
+dist/
 .DS_Store
 *.onnx
-images
-models
+node_modules/

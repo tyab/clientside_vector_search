@@ -1,4 +1,9 @@
-// DOM Elements
+import ort from "onnxruntime-web";
+
+// Set path to wasm files. The files are copied to the 'dist' directory by the build script.
+ort.env.wasm.wasmPaths = "/dist/";
+
+// --- DOM Elements ---
 const indexButton = document.getElementById("index-button");
 const searchInput = document.getElementById("search-input");
 const statusLog = document.getElementById("status-log");
@@ -8,34 +13,39 @@ const indexProgressContainer = document.getElementById(
 );
 const progressBar = document.getElementById("index-progress-bar");
 
-// --- Web Worker ---
-let worker;
+// --- Web Workers ---
+let indexingWorker;
+let searchWorkers = [];
 
-// --- IndexedDB ---
-let db;
-const DB_NAME = "VectorSearchDB";
-const DB_VERSION = 1;
+// --- IndexedDB (for app config and vectors) ---
+let configDb;
+const CONFIG_DB_NAME = "VectorSearchConfigDB";
+const CONFIG_DB_VERSION = 1;
+
+const VECTOR_DB_NAME = "ImageVectorDB";
+const VECTOR_DB_VERSION = 1;
+const VECTOR_STORE_NAME = "vectors";
 
 // --- ONNX Model & Session ---
 let session;
-const modelPath = "model_fp16.onnx";
+const modelPath = "/model_fp16.onnx";
 
 // Constants from preprocessor_config.json
 const modelInputSize = 224;
 const mean = [0.485, 0.456, 0.406];
 const std = [0.229, 0.224, 0.225];
+const DINO_VECTOR_SIZE = 384; // DINOv2-S/14 has 384 dimensions
 
 /**
- * Initializes the IndexedDB database and object stores.
+ * Initializes an IndexedDB database for storing application configuration.
  */
-async function initDB() {
+async function initConfigDB() {
   return new Promise((resolve, reject) => {
-    if (db) {
-      resolve(db);
-      return;
+    if (configDb) {
+      return resolve(configDb);
     }
-    log("データベースを初期化しています...");
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    log("設定用データベースを初期化しています...");
+    const request = indexedDB.open(CONFIG_DB_NAME, CONFIG_DB_VERSION);
 
     request.onerror = (event) => {
       log(`データベースエラー: ${event.target.errorCode}`);
@@ -43,27 +53,50 @@ async function initDB() {
     };
 
     request.onsuccess = (event) => {
-      db = event.target.result;
-      log("データベースの初期化が完了しました。");
-      resolve(db);
+      configDb = event.target.result;
+      log("設定用データベースの初期化が完了しました。");
+      resolve(configDb);
     };
 
     request.onupgradeneeded = (event) => {
-      log("データベースをアップグレードします。");
+      log("設定用データベースをアップグレードします。");
       const tempDb = event.target.result;
       if (!tempDb.objectStoreNames.contains("config")) {
         log('"config"オブジェクトストアを作成します。');
         tempDb.createObjectStore("config");
       }
-      if (!tempDb.objectStoreNames.contains("vectors")) {
-        log('"vectors"オブジェクトストアを作成します。');
-        const vectorStore = tempDb.createObjectStore("vectors", {
-          keyPath: "id",
-          autoIncrement: true,
-        });
-        // To allow searching by fileName, which might be useful later
-        vectorStore.createIndex("fileName", "fileName", { unique: true });
+    };
+  });
+}
+
+/**
+ * Gets the total number of vectors from the vector database.
+ */
+async function getVectorCount() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(VECTOR_DB_NAME, VECTOR_DB_VERSION);
+    request.onerror = (event) => reject(event.target.errorCode);
+    request.onsuccess = (event) => {
+      const db = event.target.result;
+      if (!db.objectStoreNames.contains(VECTOR_STORE_NAME)) {
+        db.close();
+        return resolve(0);
       }
+      const transaction = db.transaction([VECTOR_STORE_NAME], "readonly");
+      const store = transaction.objectStore(VECTOR_STORE_NAME);
+      const countRequest = store.count();
+      countRequest.onsuccess = () => {
+        resolve(countRequest.result);
+        db.close();
+      };
+      countRequest.onerror = (event) => {
+        reject(event.target.error);
+        db.close();
+      };
+    };
+    request.onupgradeneeded = (event) => {
+      event.target.transaction.abort();
+      resolve(0);
     };
   });
 }
@@ -76,9 +109,6 @@ async function loadModel() {
     return;
   }
   log("モデルを読み込んでいます...");
-  // Set common paths
-  ort.env.wasm.wasmPaths =
-    "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.0/dist/";
 
   try {
     log("WebGPU実行プロバイダーでのセッション作成を試みます...");
@@ -104,60 +134,42 @@ async function loadModel() {
   }
 }
 
-/**
- * Preprocesses an image file into a tensor for the model.
- * This function is used for single-image search on the main thread.
- */
-function imageToTensor(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement("canvas");
-        canvas.width = modelInputSize;
-        canvas.height = modelInputSize;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, modelInputSize, modelInputSize);
-        const imageData = ctx.getImageData(
-          0,
-          0,
-          modelInputSize,
-          modelInputSize
-        );
+const float32ToFloat16 = (function () {
+  const floatView = new Float32Array(1);
+  const int32View = new Int32Array(floatView.buffer);
 
-        const { data } = imageData;
-        const float32Data = new Float32Array(
-          3 * modelInputSize * modelInputSize
-        );
+  return function (val) {
+    floatView[0] = val;
+    const x = int32View[0];
 
-        for (let i = 0; i < modelInputSize * modelInputSize; i++) {
-          const r = data[i * 4 + 0] / 255;
-          const g = data[i * 4 + 1] / 255;
-          const b = data[i * 4 + 2] / 255;
+    let bits = (x >> 16) & 0x8000; // sign
+    let m = (x >> 12) & 0x07ff; // mantissa
+    const e = (x >> 23) & 0xff; // exponent
 
-          float32Data[i] = (r - mean[0]) / std[0];
-          float32Data[i + modelInputSize * modelInputSize] =
-            (g - mean[1]) / std[1];
-          float32Data[i + 2 * modelInputSize * modelInputSize] =
-            (b - mean[2]) / std[2];
-        }
+    if (e < 103) {
+      // Underflow
+      return bits;
+    }
 
-        const tensor = new ort.Tensor("float32", float32Data, [
-          1,
-          3,
-          modelInputSize,
-          modelInputSize,
-        ]);
-        resolve(tensor);
-      };
-      img.onerror = reject;
-      img.src = e.target.result;
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
+    if (e > 142) {
+      // Overflow
+      bits |= 0x7c00;
+      bits |= (e == 255 ? 0 : 1) && x & 0x007fffff;
+      return bits;
+    }
+
+    if (e < 113) {
+      // Denormalized
+      m |= 0x0800;
+      bits |= (m >> (114 - e)) + ((m >> (113 - e)) & 1);
+      return bits;
+    }
+
+    bits |= ((e - 112) << 10) | (m >> 1);
+    bits += m & 1;
+    return bits;
+  };
+})();
 
 function imageToTensor_fp16(file) {
   return new Promise((resolve, reject) => {
@@ -178,7 +190,7 @@ function imageToTensor_fp16(file) {
         );
 
         const { data } = imageData;
-        const float16Data = new Float16Array(
+        const float16Data = new Uint16Array(
           3 * modelInputSize * modelInputSize
         );
 
@@ -187,11 +199,12 @@ function imageToTensor_fp16(file) {
           const g = data[i * 4 + 1] / 255;
           const b = data[i * 4 + 2] / 255;
 
-          float16Data[i] = (r - mean[0]) / std[0];
-          float16Data[i + modelInputSize * modelInputSize] =
-            (g - mean[1]) / std[1];
+          float16Data[i] = float32ToFloat16((r - mean[0]) / std[0]);
+          float16Data[i + modelInputSize * modelInputSize] = float32ToFloat16(
+            (g - mean[1]) / std[1]
+          );
           float16Data[i + 2 * modelInputSize * modelInputSize] =
-            (b - mean[2]) / std[2];
+            float32ToFloat16((b - mean[2]) / std[2]);
         }
 
         const tensor = new ort.Tensor("float16", float16Data, [
@@ -229,7 +242,33 @@ async function getEmbedding(file) {
     log("推論が完了しました。");
 
     const outputTensor = results[session.outputNames[0]];
-    return outputTensor.data;
+
+    const data = outputTensor.data;
+    const numVectors = 100;
+    const vectorSize = 384;
+    const averaged = new Float16Array(vectorSize).fill(0);
+
+    for (let i = 0; i < numVectors; i++) {
+      for (let j = 0; j < vectorSize; j++) {
+        averaged[j] += data[i * vectorSize + j];
+      }
+    }
+    for (let j = 0; j < vectorSize; j++) {
+      averaged[j] /= numVectors;
+    }
+
+    let mag = 0;
+    for (let i = 0; i < averaged.length; i++) {
+      mag += averaged[i] * averaged[i];
+    }
+    mag = Math.sqrt(mag);
+    if (mag > 0) {
+      for (let i = 0; i < averaged.length; i++) {
+        averaged[i] /= mag;
+      }
+    }
+
+    return averaged; // Return the Float32Array directly
   } catch (err) {
     log(`ベクトル生成エラー: ${err.message}`);
     console.error(err);
@@ -238,23 +277,85 @@ async function getEmbedding(file) {
 }
 
 /**
- * Calculates the cosine similarity between two vectors.
+ * Orchestrates the multi-worker GPU search.
  */
-function cosineSimilarity(vecA, vecB) {
-  let dotProduct = 0;
-  let magA = 0;
-  let magB = 0;
-  for (let i = 0; i < vecA.length; i++) {
-    dotProduct += vecA[i] * vecB[i];
-    magA += vecA[i] * vecA[i];
-    magB += vecB[i] * vecB[i];
+async function executeSearch(queryVector) {
+  const totalVectors = await getVectorCount();
+  const useGPU = "gpu" in navigator;
+  const workerScript = useGPU
+    ? "dist/gpu-search.worker.js"
+    : "dist/cpu-search.worker.js";
+  const numWorkers = navigator.hardwareConcurrency || 4;
+
+  log(
+    `検索を開始します。総ベクトル数: ${totalVectors}, 使用ワーカー数: ${numWorkers}`
+  );
+  log(`検索パス: ${useGPU ? "WebGPU" : "CPU Fallback"}`);
+
+  // Terminate any previous workers
+  searchWorkers.forEach((w) => w.terminate());
+  searchWorkers = [];
+
+  const vectorsPerWorker = Math.ceil(totalVectors / numWorkers);
+  const workerPromises = [];
+
+  for (let i = 0; i < numWorkers; i++) {
+    if (i * vectorsPerWorker >= totalVectors) continue;
+
+    const worker = new Worker(workerScript, { type: "module" });
+    searchWorkers.push(worker);
+
+    const promise = new Promise((resolve, reject) => {
+      worker.onmessage = (event) => {
+        const { type, payload, message } = event.data;
+        if (type === "search-complete") {
+          log(
+            `ワーカー ${i} が完了しました。結果 ${payload.results.length} 件`
+          );
+          resolve(payload.results);
+        } else if (type === "search-error") {
+          reject(new Error(`ワーカー ${i} エラー: ${message}`));
+        }
+      };
+      worker.onerror = (err) =>
+        reject(new Error(`ワーカー ${i} で予期せぬエラー: ${err.message}`));
+    });
+
+    workerPromises.push(promise);
+
+    const offset = i * vectorsPerWorker;
+    const count = vectorsPerWorker;
+
+    log(`ワーカー ${i} にオフセット ${offset}, ${count}件を割り当てます`);
+    worker.postMessage({
+      type: "start-search",
+      payload: {
+        queryVector,
+        partition: { offset, count },
+        vectorSize: DINO_VECTOR_SIZE,
+      },
+    });
   }
-  magA = Math.sqrt(magA);
-  magB = Math.sqrt(magB);
-  if (magA === 0 || magB === 0) {
-    return 0;
+
+  try {
+    const allPartialResults = await Promise.all(workerPromises);
+    log("すべてのワーカーから結果を受信しました。結果を統合します...");
+
+    const finalResults = allPartialResults
+      .flat()
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, 10);
+
+    await displayResults(finalResults);
+  } catch (err) {
+    log(`検索処理中にエラーが発生しました: ${err.message}`);
+    console.error(err);
+  } finally {
+    // Clean up workers after search is complete
+    searchWorkers.forEach((w) => w.terminate());
+    searchWorkers = [];
+    log("検索ワーカーをクリーンアップしました。");
   }
-  return dotProduct / (magA * magB);
 }
 
 /**
@@ -264,7 +365,7 @@ async function displayResults(results) {
   log("検索結果を表示しています...");
   resultsContainer.innerHTML = "";
 
-  const tx = db.transaction("config", "readonly");
+  const tx = configDb.transaction("config", "readonly");
   const store = tx.objectStore("config");
   const dirHandle = await new Promise((resolve, reject) => {
     const req = store.get("directoryHandle");
@@ -318,22 +419,20 @@ indexButton.addEventListener("click", async () => {
     const dirHandle = await window.showDirectoryPicker();
     log(`フォルダが選択されました: ${dirHandle.name}`);
 
-    db = await initDB();
+    configDb = await initConfigDB();
 
     log("ディレクトリハンドルをDBに保存します...");
-    const txConfig = db.transaction("config", "readwrite");
+    const txConfig = configDb.transaction("config", "readwrite");
     const storeConfig = txConfig.objectStore("config");
     storeConfig.put(dirHandle, "directoryHandle");
     await txConfig.done;
     log("ディレクトリハンドルを保存しました。");
 
-    // Clear previous results and progress
     resultsContainer.innerHTML = "";
     progressBar.value = 0;
     indexProgressContainer.style.display = "block";
 
-    // Start the worker
-    worker.postMessage({ type: "start-indexing", dirHandle });
+    indexingWorker.postMessage({ type: "start-indexing", dirHandle });
   } catch (err) {
     if (err.name === "AbortError") {
       log("フォルダの選択がキャンセルされました。");
@@ -351,37 +450,19 @@ searchInput.addEventListener("change", async (event) => {
   log(`検索画像が選択されました: ${file.name}`);
   resultsContainer.innerHTML = "";
 
+  const vectorCount = await getVectorCount();
+  if (vectorCount === 0) {
+    log(
+      "エラー: 検索対象のベクトルがDBにありません。先にインデックスを構築してください。"
+    );
+    return;
+  }
+
   const queryEmbedding = await getEmbedding(file);
 
   if (queryEmbedding) {
     log(`ベクトル計算完了。次元数: ${queryEmbedding.length}`);
-    log("データベース内のベクトルとの類似度を計算しています...");
-
-    const tx = db.transaction("vectors", "readonly");
-    const store = tx.objectStore("vectors");
-    const allVectors = await new Promise((resolve, reject) => {
-      const req = store.getAll();
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-
-    if (allVectors.length === 0) {
-      log(
-        "インデックスにベクトルがありません。先にインデックスを構築してください。"
-      );
-      return;
-    }
-
-    const results = [];
-    for (const item of allVectors) {
-      const similarity = cosineSimilarity(queryEmbedding, item.embedding);
-      results.push({ fileName: item.fileName, similarity: similarity });
-    }
-
-    results.sort((a, b) => b.similarity - a.similarity);
-    log(`検索完了。${results.length}件のアイテムと比較しました。`);
-
-    await displayResults(results.slice(0, 10)); // Show top 10
+    await executeSearch(queryEmbedding);
   }
 });
 
@@ -389,15 +470,15 @@ searchInput.addEventListener("change", async (event) => {
 
 function log(message) {
   console.log(message);
-  statusLog.textContent = `${new Date().toISOString()}: ${message}\n${
-    statusLog.textContent
-  }`;
+  statusLog.textContent =
+    `${new Date().toISOString()}: ${message}\n` + statusLog.textContent;
 }
 
 function setupWorker() {
-  worker = new Worker("worker.js");
+  // This worker is now only for indexing
+  indexingWorker = new Worker("dist/worker.js", { type: "module" });
 
-  worker.onmessage = (event) => {
+  indexingWorker.onmessage = async (event) => {
     const { type, message, current, total, count } = event.data;
     switch (type) {
       case "log":
@@ -407,15 +488,17 @@ function setupWorker() {
         if (total) {
           progressBar.max = total;
         }
-        if (current) {
+        if (current !== undefined) {
           progressBar.value = current;
         }
         break;
       case "indexing-complete":
         log(
-          `インデックス作成が完了しました。合計${count}個のファイルが処理されました。`
+          `ベクトル生成が完了しました。合計${count}個のファイルが処理されました。`
         );
         indexProgressContainer.style.display = "none";
+        const newSize = await getVectorCount();
+        log(`現在のDB内のベクトル数: ${newSize}`);
         break;
       case "error":
         log(`ワーカーエラー: ${message}`);
@@ -424,8 +507,10 @@ function setupWorker() {
     }
   };
 
-  worker.onerror = (error) => {
-    log(`ワーカーで予期せぬエラーが発生しました: ${error.message}`);
+  indexingWorker.onerror = (error) => {
+    log(
+      `インデックス作成ワーカーで予期せぬエラーが発生しました: ${error.message}`
+    );
     console.error(error);
     indexProgressContainer.style.display = "none";
   };
@@ -435,11 +520,13 @@ function setupWorker() {
 (async () => {
   log("アプリケーションを初期化しています...");
   setupWorker();
-  db = await initDB();
+  await initConfigDB(); // Init DB for config
+  const vectorCount = await getVectorCount();
+  log(`現在のDB内のベクトル数: ${vectorCount}`);
 
   // Check for saved directory handle
   try {
-    const tx = db.transaction("config", "readonly");
+    const tx = configDb.transaction("config", "readonly");
     const store = tx.objectStore("config");
     const dirHandle = await new Promise((resolve, reject) => {
       const req = store.get("directoryHandle");
