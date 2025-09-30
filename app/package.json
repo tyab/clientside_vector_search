@@ -13,9 +13,11 @@
   "dependencies": {
     "express": "^5.1.0",
     "mememo": "^0.1.0",
-    "onnxruntime-web": "^1.23.0"
+    "onnxruntime-web": "^1.23.0",
+    "pako": "^2.1.0"
   },
   "devDependencies": {
+    "@types/pako": "^2.0.4",
     "esbuild": "^0.21.5"
   }
 }

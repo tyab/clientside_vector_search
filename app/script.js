@@ -1,4 +1,5 @@
 import ort from "onnxruntime-web";
+import pako from "pako";
 
 // Set path to wasm files. The files are copied to the 'dist' directory by the build script.
 ort.env.wasm.wasmPaths = "/dist/";
@@ -12,6 +13,9 @@ const indexProgressContainer = document.getElementById(
   "index-progress-container"
 );
 const progressBar = document.getElementById("index-progress-bar");
+const exportIndexButton = document.getElementById("export-index-button");
+const importIndexButton = document.getElementById("import-index-button");
+const importIndexInput = document.getElementById("import-index-input");
 
 // --- Web Workers ---
 let indexingWorker;
@@ -279,7 +283,7 @@ async function getEmbedding(file) {
 /**
  * Orchestrates the multi-worker GPU search.
  */
-async function executeSearch(queryVector) {
+async function executeSearch(queryVector, searchStartTime) {
   const totalVectors = await getVectorCount();
   const useGPU = "gpu" in navigator;
   const workerScript = useGPU
@@ -298,6 +302,7 @@ async function executeSearch(queryVector) {
 
   const vectorsPerWorker = Math.ceil(totalVectors / numWorkers);
   const workerPromises = [];
+  const searchWorkerStartTime = performance.now();
 
   for (let i = 0; i < numWorkers; i++) {
     if (i * vectorsPerWorker >= totalVectors) continue;
@@ -339,7 +344,12 @@ async function executeSearch(queryVector) {
 
   try {
     const allPartialResults = await Promise.all(workerPromises);
-    log("すべてのワーカーから結果を受信しました。結果を統合します...");
+    const workerSearchTime = performance.now() - searchWorkerStartTime;
+    log(
+      `すべてのワーカーから結果を受信しました。結果を統合します... (${workerSearchTime.toFixed(
+        2
+      )}ms)`
+    );
 
     const finalResults = allPartialResults
       .flat()
@@ -355,6 +365,10 @@ async function executeSearch(queryVector) {
     searchWorkers.forEach((w) => w.terminate());
     searchWorkers = [];
     log("検索ワーカーをクリーンアップしました。");
+    if (searchStartTime) {
+      const totalSearchTime = performance.now() - searchStartTime;
+      log(`検索全体の処理が完了しました。(${totalSearchTime.toFixed(2)}ms)`);
+    }
   }
 }
 
@@ -411,6 +425,33 @@ async function displayResults(results) {
   }
 }
 
+// --- Index Import/Export ---
+
+async function getAllVectors() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(VECTOR_DB_NAME, VECTOR_DB_VERSION);
+    request.onerror = (event) => reject(event.target.errorCode);
+    request.onsuccess = (event) => {
+      const db = event.target.result;
+      if (!db.objectStoreNames.contains(VECTOR_STORE_NAME)) {
+        db.close();
+        return resolve([]);
+      }
+      const transaction = db.transaction([VECTOR_STORE_NAME], "readonly");
+      const store = transaction.objectStore(VECTOR_STORE_NAME);
+      const getAllRequest = store.getAll();
+      getAllRequest.onsuccess = () => {
+        resolve(getAllRequest.result);
+        db.close();
+      };
+      getAllRequest.onerror = (event) => {
+        reject(event.target.error);
+        db.close();
+      };
+    };
+  });
+}
+
 // --- Main Event Listeners ---
 
 indexButton.addEventListener("click", async () => {
@@ -464,6 +505,78 @@ searchInput.addEventListener("change", async (event) => {
     log(`ベクトル計算完了。次元数: ${queryEmbedding.length}`);
     await executeSearch(queryEmbedding);
   }
+});
+
+exportIndexButton.addEventListener("click", async () => {
+  log("インデックスのエクスポートを開始します...");
+  try {
+    const allVectors = await getAllVectors();
+    if (allVectors.length === 0) {
+      log("エクスポートするインデックスがありません。");
+      return;
+    }
+
+    // Convert Float32Array to regular array for JSON serialization
+    const serializableVectors = allVectors.map(item => ({
+      ...item,
+      vector: Array.from(item.vector)
+    }));
+
+    const jsonString = JSON.stringify(serializableVectors);
+    const compressed = pako.gzip(jsonString);
+
+    const blob = new Blob([compressed], { type: "application/gzip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "vector-index.json.gz";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+
+    log(`インデックスを vector-index.json.gz としてエクスポートしました。`);
+  } catch (err) {
+    log(`エクスポート中にエラーが発生しました: ${err.message}`);
+    console.error(err);
+  }
+});
+
+importIndexButton.addEventListener("click", () => {
+  importIndexInput.click();
+});
+
+importIndexInput.addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  log(`インデックスファイル [${file.name}] のインポートを開始します...`);
+
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const compressedData = new Uint8Array(e.target.result);
+      const decompressed = pako.inflate(compressedData, { to: "string" });
+      const vectors = JSON.parse(decompressed);
+      
+      // Convert vector arrays back to Float32Array
+      const finalVectors = vectors.map(item => ({
+        ...item,
+        vector: new Float32Array(item.vector)
+      }));
+
+      indexingWorker.postMessage({ type: "import-index", payload: finalVectors });
+      log(`${finalVectors.length}件のベクトルをインポートするためにワーカーに送信しました。`);
+
+    } catch (err) {
+      log(`インデックスのインポート中にエラーが発生しました: ${err.message}`);
+      console.error(err);
+    }
+  };
+  reader.onerror = (e) => {
+      log(`ファイルの読み込み中にエラーが発生しました: ${e.target.error}`);
+  };
+  reader.readAsArrayBuffer(file);
 });
 
 // --- Utility Functions ---

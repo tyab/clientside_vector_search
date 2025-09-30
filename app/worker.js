@@ -123,7 +123,9 @@ async function imageToTensor(file) {
 
 // --- Main Message Handler ---
 self.onmessage = async (event) => {
-  if (event.data.type === "start-indexing") {
+  const { type, payload } = event.data;
+
+  if (type === "start-indexing") {
     const { dirHandle } = event.data;
     log("ベクトル生成処理をワーカーで開始します。");
 
@@ -185,6 +187,20 @@ self.onmessage = async (event) => {
 
     } catch (err) {
       log(`ベクトル生成中にエラーが発生しました: ${err.message}`);
+      console.error(err);
+      postMessage({ type: "error", message: err.message });
+    }
+  } else if (type === "import-index") {
+    log("インデックスのインポート処理をワーカーで開始します。");
+    try {
+      await initDB();
+      await clearVectorStore();
+      log(`DBをクリアしました。${payload.length}件のベクトルを保存します...`);
+      await saveBatchToDB(payload);
+      log("インデックスのインポートが完了しました。");
+      postMessage({ type: "indexing-complete", count: payload.length });
+    } catch (err) {
+      log(`インデックスのインポート中にエラーが発生しました: ${err.message}`);
       console.error(err);
       postMessage({ type: "error", message: err.message });
     }

@@ -24,6 +24,13 @@
     </fieldset>
 
     <fieldset>
+      <legend>インデックス管理</legend>
+      <button id="export-index-button">インデックスをエクスポート</button>
+      <input type="file" id="import-index-input" accept=".json.gz" style="display: none;" />
+      <button id="import-index-button">インデックスをインポート</button>
+    </fieldset>
+
+    <fieldset>
       <legend>Phase 2: Search</legend>
       <label for="search-input">検索する画像を選択:</label>
       <input type="file" id="search-input" accept="image/*" />
