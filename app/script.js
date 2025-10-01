@@ -1,5 +1,6 @@
 import ort from "onnxruntime-web";
 import pako from "pako";
+import { LSH, buildAsyncBuckets, HAVI, euclideanDistance } from "./havi.web.js";
 
 // Set path to wasm files. The files are copied to the 'dist' directory by the build script.
 ort.env.wasm.wasmPaths = "/dist/";
@@ -16,12 +17,13 @@ const progressBar = document.getElementById("index-progress-bar");
 const exportIndexButton = document.getElementById("export-index-button");
 const importIndexButton = document.getElementById("import-index-button");
 const importIndexInput = document.getElementById("import-index-input");
+const debugLshButton = document.getElementById("debug-lsh-button");
+const inspectHaviDbButton = document.getElementById("inspect-havi-db-button");
 
 // --- Web Workers ---
 let indexingWorker;
-let searchWorkers = [];
 
-// --- IndexedDB (for app config and vectors) ---
+// --- IndexedDB ---
 let configDb;
 const CONFIG_DB_NAME = "VectorSearchConfigDB";
 const CONFIG_DB_VERSION = 1;
@@ -30,15 +32,24 @@ const VECTOR_DB_NAME = "ImageVectorDB";
 const VECTOR_DB_VERSION = 1;
 const VECTOR_STORE_NAME = "vectors";
 
+const HAVI_DB_NAME = "HAVI_DB";
+
 // --- ONNX Model & Session ---
 let session;
 const modelPath = "/model_fp16.onnx";
 
-// Constants from preprocessor_config.json
+// --- HAVI/LSH Instances ---
+let lsh;
+let havi;
+
+// Constants
 const modelInputSize = 224;
 const mean = [0.485, 0.456, 0.406];
 const std = [0.229, 0.224, 0.225];
-const DINO_VECTOR_SIZE = 384; // DINOv2-S/14 has 384 dimensions
+const DINO_VECTOR_SIZE = 384;
+const LSH_TABLES = 8;
+const LSH_HASHES = 16;
+
 
 /**
  * Initializes an IndexedDB database for storing application configuration.
@@ -250,7 +261,7 @@ async function getEmbedding(file) {
     const data = outputTensor.data;
     const numVectors = 100;
     const vectorSize = 384;
-    const averaged = new Float16Array(vectorSize).fill(0);
+    const averaged = new Float32Array(vectorSize).fill(0);
 
     for (let i = 0; i < numVectors; i++) {
       for (let j = 0; j < vectorSize; j++) {
@@ -272,7 +283,7 @@ async function getEmbedding(file) {
       }
     }
 
-    return averaged; // Return the Float32Array directly
+    return averaged; // Return the Float32Array
   } catch (err) {
     log(`ベクトル生成エラー: ${err.message}`);
     console.error(err);
@@ -281,96 +292,39 @@ async function getEmbedding(file) {
 }
 
 /**
- * Orchestrates the multi-worker GPU search.
+ * Orchestrates the search using the HAVI index.
  */
 async function executeSearch(queryVector, searchStartTime) {
-  const totalVectors = await getVectorCount();
-  const useGPU = "gpu" in navigator;
-  const workerScript = useGPU
-    ? "dist/gpu-search.worker.js"
-    : "dist/cpu-search.worker.js";
-  const numWorkers = navigator.hardwareConcurrency || 4;
-
-  log(
-    `検索を開始します。総ベクトル数: ${totalVectors}, 使用ワーカー数: ${numWorkers}`
-  );
-  log(`検索パス: ${useGPU ? "WebGPU" : "CPU Fallback"}`);
-
-  // Terminate any previous workers
-  searchWorkers.forEach((w) => w.terminate());
-  searchWorkers = [];
-
-  const vectorsPerWorker = Math.ceil(totalVectors / numWorkers);
-  const workerPromises = [];
-  const searchWorkerStartTime = performance.now();
-
-  for (let i = 0; i < numWorkers; i++) {
-    if (i * vectorsPerWorker >= totalVectors) continue;
-
-    const worker = new Worker(workerScript, { type: "module" });
-    searchWorkers.push(worker);
-
-    const promise = new Promise((resolve, reject) => {
-      worker.onmessage = (event) => {
-        const { type, payload, message } = event.data;
-        if (type === "search-complete") {
-          log(
-            `ワーカー ${i} が完了しました。結果 ${payload.results.length} 件`
-          );
-          resolve(payload.results);
-        } else if (type === "search-error") {
-          reject(new Error(`ワーカー ${i} エラー: ${message}`));
-        }
-      };
-      worker.onerror = (err) =>
-        reject(new Error(`ワーカー ${i} で予期せぬエラー: ${err.message}`));
-    });
-
-    workerPromises.push(promise);
-
-    const offset = i * vectorsPerWorker;
-    const count = Math.min(vectorsPerWorker, totalVectors - offset);
-
-    log(`ワーカー ${i} にオフセット ${offset}, ${count}件を割り当てます`);
-    worker.postMessage({
-      type: "start-search",
-      payload: {
-        queryVector,
-        partition: { offset, count },
-        vectorSize: DINO_VECTOR_SIZE,
-      },
-    });
+  if (!havi) {
+      log("エラー: HAVIインデックスが初期化されていません。先にインデックスを構築してください。");
+      return;
   }
+  log("HAVIインデックスを使って検索を開始します...");
 
   try {
-    const allPartialResults = await Promise.all(workerPromises);
-    const workerSearchTime = performance.now() - searchWorkerStartTime;
-    log(
-      `すべてのワーカーから結果を受信しました。結果を統合します... (${workerSearchTime.toFixed(
-        2
-      )}ms)`
-    );
-
-    const finalResults = allPartialResults
-      .flat()
-      .sort((a, b) => b.similarity - a.similarity)
-      .slice(0, 10);
-
-    await displayResults(finalResults);
-  } catch (err) {
-    log(`検索処理中にエラーが発生しました: ${err.message}`);
-    console.error(err);
-  } finally {
-    // Clean up workers after search is complete
-    searchWorkers.forEach((w) => w.terminate());
-    searchWorkers = [];
-    log("検索ワーカーをクリーンアップしました。");
-    if (searchStartTime) {
+      const results = await havi.search(queryVector, 10);
       const totalSearchTime = performance.now() - searchStartTime;
-      log(`検索全体の処理が完了しました。(${totalSearchTime.toFixed(2)}ms)`);
-    }
+      log(`HAVI検索が完了しました。候補者数: ${results.length} (${totalSearchTime.toFixed(2)}ms)`);
+
+      // Convert distance to similarity for display
+      const finalResults = results.map(r => ({
+          fileName: r.id, // In our case, the ID is the fileName
+          similarity: 1 / (1 + r.distance) // Example: inverse distance
+      }));
+
+      await displayResults(finalResults);
+
+  } catch (err) {
+      log(`HAVI検索処理中にエラーが発生しました: ${err.message}`);
+      console.error(err);
+  } finally {
+      if (searchStartTime) {
+          const totalSearchTime = performance.now() - searchStartTime;
+          log(`検索全体の処理が完了しました。(${totalSearchTime.toFixed(2)}ms)`);
+      }
   }
 }
+
 
 /**
  * Displays the search results in the DOM.
@@ -427,30 +381,120 @@ async function displayResults(results) {
 
 // --- Index Import/Export ---
 
-async function getAllVectors() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(VECTOR_DB_NAME, VECTOR_DB_VERSION);
-    request.onerror = (event) => reject(event.target.errorCode);
-    request.onsuccess = (event) => {
-      const db = event.target.result;
-      if (!db.objectStoreNames.contains(VECTOR_STORE_NAME)) {
+async function processAllVectorsInBatches(batchSize, callback) {
+    const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(VECTOR_DB_NAME, VECTOR_DB_VERSION);
+        request.onerror = (e) => reject(e.target.error);
+        request.onsuccess = (e) => resolve(e.target.result);
+        request.onupgradeneeded = (e) => {
+            e.target.transaction.abort();
+            reject(new Error("Database upgrade needed during processing."));
+        };
+    });
+
+    let allKeys;
+    try {
+        const tx = db.transaction(VECTOR_STORE_NAME, 'readonly');
+        const store = tx.objectStore(VECTOR_STORE_NAME);
+        allKeys = await new Promise((resolve, reject) => {
+            const req = store.getAllKeys();
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = (e) => reject(e.target.error);
+        });
+    } catch (e) {
         db.close();
-        return resolve([]);
-      }
-      const transaction = db.transaction([VECTOR_STORE_NAME], "readonly");
-      const store = transaction.objectStore(VECTOR_STORE_NAME);
-      const getAllRequest = store.getAll();
-      getAllRequest.onsuccess = () => {
-        resolve(getAllRequest.result);
+        throw e;
+    }
+
+    try {
+        for (let i = 0; i < allKeys.length; i += batchSize) {
+            const keysBatch = allKeys.slice(i, i + batchSize);
+            if (keysBatch.length === 0) continue;
+
+            const vectorBatch = await new Promise((resolve, reject) => {
+                const tx = db.transaction(VECTOR_STORE_NAME, 'readonly');
+                const store = tx.objectStore(VECTOR_STORE_NAME);
+                const requests = keysBatch.map(key => store.get(key));
+                
+                tx.oncomplete = () => {
+                    const finalResults = requests.map(req => req.result);
+                    resolve(finalResults.filter(Boolean));
+                };
+                tx.onerror = (e) => reject(e.target.error);
+            });
+
+            if (vectorBatch.length > 0) {
+                await callback(vectorBatch);
+            }
+        }
+    } finally {
         db.close();
-      };
-      getAllRequest.onerror = (event) => {
-        reject(event.target.error);
-        db.close();
-      };
-    };
-  });
+    }
 }
+
+async function buildLshIndex() {
+    log("LSHインデックスのストリーミング構築を開始します...");
+    indexProgressContainer.style.display = "block";
+    progressBar.value = 0;
+
+    try {
+        const vectorCount = await getVectorCount();
+        if (vectorCount === 0) {
+            log("LSHインデックスを構築するためのベクトルがありません。");
+            indexProgressContainer.style.display = "none";
+            return;
+        }
+        log(`${vectorCount}個のベクトルでLSHインデックスを構築します。`);
+
+        lsh = new LSH(DINO_VECTOR_SIZE, LSH_TABLES, LSH_HASHES);
+
+        // Clear any previous LSH index data
+        const deleteRequest = indexedDB.deleteDatabase(HAVI_DB_NAME);
+        await new Promise((resolve, reject) => {
+            deleteRequest.onsuccess = () => {
+                log(`古いLSHデータベース (${HAVI_DB_NAME}) を削除しました。`);
+                resolve();
+            };
+            deleteRequest.onerror = (e) => {
+                 log(`古いLSHデータベースの削除に失敗しました: ${e.target.error}`);
+                 reject(e.target.error);
+            };
+            deleteRequest.onblocked = () => {
+                log("LSHデータベースの削除がブロックされました。ページをリロードしてください。");
+                reject("LSH DB delete blocked");
+            };
+        });
+
+        let processedCount = 0;
+        const BATCH_SIZE = 512;
+
+        const batchCallback = async (vectorBatch) => {
+            // The first batch will create the DB, subsequent batches will append.
+            await buildAsyncBuckets(vectorBatch, lsh, HAVI_DB_NAME, () => {}, true);
+            processedCount += vectorBatch.length;
+            log(`処理済み: ${processedCount} / ${vectorCount}`);
+            progressBar.max = vectorCount;
+            progressBar.value = processedCount;
+        };
+
+        await processAllVectorsInBatches(BATCH_SIZE, batchCallback);
+
+        const txConfig = configDb.transaction("config", "readwrite");
+        const storeConfig = txConfig.objectStore("config");
+        storeConfig.put(lsh.toJSON(), "lshConfig");
+        await txConfig.done;
+
+        log("LSHインデックスの構築が完了しました。");
+        havi = new HAVI(lsh, VECTOR_DB_NAME, HAVI_DB_NAME);
+
+    } catch (err) {
+        log(`LSHインデックスの構築中にエラーが発生しました: ${err.message}`);
+        console.error(err);
+    } finally {
+        indexProgressContainer.style.display = "none";
+    }
+}
+
 
 // --- Main Event Listeners ---
 
@@ -488,6 +532,7 @@ searchInput.addEventListener("change", async (event) => {
   const file = event.target.files[0];
   if (!file) return;
 
+  const searchStartTime = performance.now();
   log(`検索画像が選択されました: ${file.name}`);
   resultsContainer.innerHTML = "";
 
@@ -503,18 +548,24 @@ searchInput.addEventListener("change", async (event) => {
 
   if (queryEmbedding) {
     log(`ベクトル計算完了。次元数: ${queryEmbedding.length}`);
-    await executeSearch(queryEmbedding);
+    await executeSearch(queryEmbedding, searchStartTime);
   }
 });
 
 exportIndexButton.addEventListener("click", async () => {
   log("インデックスのエクスポートを開始します...");
   try {
-    const allVectors = await getAllVectors();
+    const allVectors = [];
+    await processAllVectorsInBatches(1024, (batch) => {
+        allVectors.push(...batch);
+    });
+
     if (allVectors.length === 0) {
       log("エクスポートするインデックスがありません。");
       return;
     }
+
+    log(`${allVectors.length}件のベクトルをエクスポートします。`);
 
     // Convert Float32Array to regular array for JSON serialization
     const serializableVectors = allVectors.map(item => ({
@@ -579,6 +630,64 @@ importIndexInput.addEventListener("change", async (event) => {
   reader.readAsArrayBuffer(file);
 });
 
+debugLshButton.addEventListener("click", async () => {
+  log("Debug: LSHインデックスの手動構築を開始します...");
+  await buildLshIndex();
+});
+
+inspectHaviDbButton.addEventListener("click", async () => {
+  await inspectHaviDb();
+});
+
+async function inspectHaviDb() {
+    log("Inspecting HAVI_DB contents...");
+    try {
+        const db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open("HAVI_DB");
+            request.onsuccess = e => resolve(e.target.result);
+            request.onerror = e => reject(e.target.error);
+        });
+
+        const tableNames = Array.from(db.objectStoreNames);
+        log(`HAVI_DB contains tables: ${tableNames.join(', ')}`);
+
+        if (tableNames.length === 0) {
+            log("HAVI_DB has no tables. Indexing may have failed.");
+            db.close();
+            return;
+        }
+
+        const stats = {};
+        const tx = db.transaction(tableNames, 'readonly');
+
+        const promises = tableNames.map(tableName => {
+            return new Promise((resolve, reject) => {
+                const store = tx.objectStore(tableName);
+                const req = store.count();
+                req.onsuccess = () => resolve({ table: tableName, count: req.result });
+                req.onerror = () => reject(req.error);
+            });
+        });
+        
+        const tableStats = await Promise.all(promises);
+
+        for(const stat of tableStats) {
+            stats[stat.table] = stat.count;
+        }
+
+        await new Promise(resolve => tx.oncomplete = resolve);
+        db.close();
+
+        log("HAVI_DB table stats (key counts):");
+        console.log(stats);
+        log("Inspection complete. Please share the object logged above.");
+
+    } catch (err) {
+        log(`Error inspecting HAVI_DB: ${err.message}`);
+        console.error(err);
+    }
+}
+
 // --- Utility Functions ---
 
 function log(message) {
@@ -612,6 +721,8 @@ function setupWorker() {
         indexProgressContainer.style.display = "none";
         const newSize = await getVectorCount();
         log(`現在のDB内のベクトル数: ${newSize}`);
+        // ADDED: Trigger LSH index build after vector indexing is complete
+        await buildLshIndex();
         break;
       case "error":
         log(`ワーカーエラー: ${message}`);
@@ -637,23 +748,29 @@ function setupWorker() {
   const vectorCount = await getVectorCount();
   log(`現在のDB内のベクトル数: ${vectorCount}`);
 
-  // Check for saved directory handle
+  // Check for saved LSH config and initialize HAVI
   try {
     const tx = configDb.transaction("config", "readonly");
     const store = tx.objectStore("config");
-    const dirHandle = await new Promise((resolve, reject) => {
-      const req = store.get("directoryHandle");
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = (e) => reject(e.target.error);
-    });
+    const lshConfigReq = store.get("lshConfig");
+    lshConfigReq.onsuccess = () => {
+        if (lshConfigReq.result) {
+            log("保存されたLSH設定を読み込みます。");
+            lsh = LSH.fromJSON(lshConfigReq.result);
+            havi = new HAVI(lsh, VECTOR_DB_NAME, HAVI_DB_NAME);
+            log("HAVIインデックスが検索準備完了です。");
+        }
+    };
 
-    if (dirHandle) {
-      log(
-        `保存されたディレクトリハンドルを再読み込みしました: ${dirHandle.name}`
-      );
-    }
+    const dirHandleReq = store.get("directoryHandle");
+    dirHandleReq.onsuccess = () => {
+        if (dirHandleReq.result) {
+            log(`保存されたディレクトリハンドルを再読み込みしました: ${dirHandleReq.result.name}`);
+        }
+    };
+
   } catch (err) {
-    log("保存されたディレクトリハンドルはありません。");
+    log("保存された設定の読み込み中にエラーが発生しました。");
   }
 
   log("アプリケーションの準備ができました。");

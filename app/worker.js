@@ -42,7 +42,7 @@ async function initDB() {
         request.onupgradeneeded = (e) => {
             const tempDb = e.target.result;
             if (!tempDb.objectStoreNames.contains(STORE_NAME)) {
-                tempDb.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
+                tempDb.createObjectStore(STORE_NAME, { keyPath: 'id' });
             }
         };
     });
@@ -235,7 +235,7 @@ function processInferenceOutput(outputData, batchSize, batchFiles) {
 
         normalize(averaged);
 
-        averagedVectors.push({ fileName: batchFiles[i].name, vector: averaged });
+        averagedVectors.push({ id: batchFiles[i].name, vector: averaged });
     }
     return averagedVectors;
 }

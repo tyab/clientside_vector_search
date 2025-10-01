@@ -17,11 +17,12 @@ const commonOptions = {
   logLevel: 'info',
   target: 'es2020', // For modern features like top-level await
   format: 'esm', // ES Module format
+  loader: { '.wgsl': 'text' },
 };
 
 async function build() {
   try {
-    // Build the main script and worker script in parallel
+    // Build the main script and worker scripts in parallel
     await Promise.all([
       esbuild.build({
         ...commonOptions,
@@ -35,14 +36,14 @@ async function build() {
       }),
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'gpu-search.worker.js')],
-        outfile: path.join(outdir, 'gpu-search.worker.js'),
+        entryPoints: [path.join(appDir, 'havi.web.worker.js')],
+        outfile: path.join(outdir, 'havi.web.worker.js'),
       }),
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'cpu-search.worker.js')],
-        outfile: path.join(outdir, 'cpu-search.worker.js'),
-      })
+        entryPoints: [path.join(appDir, 'distance.worker.js')],
+        outfile: path.join(outdir, 'distance.worker.js'),
+      }),
     ]);
 
     // --- Copy ONNX WASM files ---
