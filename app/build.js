@@ -31,13 +31,13 @@ async function build() {
       }),
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'worker.js')],
-        outfile: path.join(outdir, 'worker.js'),
+        entryPoints: [path.join(appDir, 'inference.worker.js')],
+        outfile: path.join(outdir, 'inference.worker.js'),
       }),
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'havi.web.worker.js')],
-        outfile: path.join(outdir, 'havi.web.worker.js'),
+        entryPoints: [path.join(appDir, 'db.worker.js')],
+        outfile: path.join(outdir, 'db.worker.js'),
       }),
       esbuild.build({
         ...commonOptions,
