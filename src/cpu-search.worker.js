@@ -8,10 +8,6 @@ const DB_VERSION = 1;
 const STORE_NAME = "vectors";
 let db;
 
-// --- Logging ---
-function log(message) {
-  console.log(`[CPU Search Worker] ${message}`);
-}
 
 // --- IndexedDB Functions ---
 async function initDB() {
@@ -77,15 +73,11 @@ self.onmessage = async (event) => {
     if (type === 'start-search') {
         const { queryVector, partition } = payload;
         const { offset, count } = partition;
-        log(`Received search task for offset ${offset}, count ${count}`);
 
         try {
             // 1. Fetch data from IndexedDB
-            log(`Fetching ${count} vectors from DB...`);
             const dbItems = await getVectorsByPartition(offset, count);
-            log(`Worker for partition ${offset}-${offset+count} found ${dbItems.length} items in DB.`);
             if (dbItems.length === 0) {
-                log("No vectors found in range.");
                 postMessage({ type: 'search-complete', payload: { results: [] } });
                 return;
             }
@@ -104,13 +96,10 @@ self.onmessage = async (event) => {
             localResults.sort((a, b) => b.similarity - a.similarity);
             const topKResults = localResults.slice(0, TOP_K);
 
-            log(`Found ${topKResults.length} results in range. Best similarity: ${topKResults[0]?.similarity.toFixed(4)}`);
-
             // 4. Send results back to main thread
             postMessage({ type: 'search-complete', payload: { results: topKResults } });
 
         } catch (err) {
-            log(`Search worker error: ${err.message}`);
             console.error(err);
             postMessage({ type: 'search-error', message: err.message });
         }

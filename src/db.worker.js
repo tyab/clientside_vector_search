@@ -11,10 +11,6 @@ let buffer = {}; // { hash: [id1, id2, ...] }
 let bufferedIds = 0;
 let flushPromise = null;
 
-// --- Utility Functions ---
-function log(message) {
-    postMessage({ type: "log", message });
-}
 
 function openDB(dbName, version) {
     return new Promise((resolve, reject) => {
@@ -35,10 +31,8 @@ self.onmessage = async (event) => {
             storeName = `table_${tableIndex}`;
             try {
                 db = await openDB(HAVI_DB_NAME, 1);
-                log(`DBワーカー ${tableIndex} が初期化されました。テーブル [${storeName}] を担当します。`);
                 postMessage({ type: 'ready' });
             } catch (err) {
-                log(`DBワーカー ${tableIndex} のDBオープン中にエラー: ${err.message}`);
                 postMessage({ type: 'error', message: err.message });
             }
             break;
@@ -61,7 +55,6 @@ self.onmessage = async (event) => {
 
         case 'flush':
             await flush();
-            log(`DBワーカー ${tableIndex} が最終書き込みを完了しました。`);
             postMessage({ type: 'flushed' });
             if (db) db.close();
             self.close(); // Worker is done
@@ -78,8 +71,6 @@ async function flush() {
         const count = bufferedIds;
         buffer = {};
         bufferedIds = 0;
-
-        log(`DBワーカー ${tableIndex}: キューに溜まった ${count} 件のIDをテーブル [${storeName}] に書き込みます...`);
 
         try {
             const tx = db.transaction([storeName], 'readwrite');
@@ -110,10 +101,8 @@ async function flush() {
                 tx.onerror = rej;
             });
 
-            log(`DBワーカー ${tableIndex}: ${count} 件の書き込みが完了しました。`);
             resolve();
         } catch (err) {
-            log(`DBワーカー ${tableIndex} の書き込み中にエラー: ${err.message}`);
             reject(err);
         }
     });

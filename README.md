@@ -1,92 +1,116 @@
 # Client-Side Image Similarity Search Engine
 
-## 1. プロジェクト概要
+## 1. Project Overview
 
-このプロジェクトは、サーバーサイドの処理を一切行わず、完全にブラウザ（クライアントサイド）のみで完結する、先進的な類似画像検索エンジンです。
+This project is an advanced image similarity search engine that operates entirely on the client-side. It is designed for **efficient index building and dynamic updates** directly in the browser, minimizing user friction without any server-side processing.
 
-ユーザーがローカル環境に保存している画像フォルダを選択すると、ブラウザがその画像を読み込み、DINOv2モデルで特徴ベクトルを計算し、IndexedDBにインデックスを構築します。検索時には、本プロジェクトのために考案された独自の近似近傍探索（ANN）アルゴリズム **HAVI (Hybrid Approximate Vector Index)** を用いて高速に候補を絞り込み、最終的な類似度をGPUで並列計算することで、極めて高速な検索を実現します。
+When a user selects a local image folder, the browser reads the images, calculates feature vectors using the DINOv3 model, and builds an index in IndexedDB. For searching, it utilizes a proprietary Approximate Nearest Neighbor (ANN) search algorithm, **HAVI (Hybrid Approximate Vector Index)**, developed for this project to rapidly narrow down candidates. The final similarity scores are then computed in parallel on the GPU.
 
-## 2. アーキテクチャ概要
+## 2. Architecture Overview
 
-- **フロントエンド:** Vanilla JavaScript, HTML, CSS
-  - `app`ディレクトリは`npm`で管理される Node.js プロジェクトとして構成。
-  - `esbuild`を利用して JavaScript モジュールとWGSLシェーダーをバンドル。
-- **Web サーバー:** Node.js + Express
-  - WebGPUの要件を満たすヘッダーを付与し、`index.html`や`dist`フォルダ等の必要最低限のファイルのみを公開するカスタムサーバー。
-- **機械学習モデル:** DINOv2 Vision Transformer (ViT-S/14, ONNX 形式)
-- **推論エンジン:** ONNX Runtime for Web (WebGPU / WASM)
-- **ストレージ:** IndexedDB
-  - 全ての特徴ベクトルとHAVIのLSHインデックスを格納。
-- **インデックス構築パイプライン:**
-  - **逐次バッチ処理:** 100万件規模のデータセットにも対応可能な、クラッシュしない安定した逐次バッチ処理方式を確立。
-
----
-### **検索パイプライン: HAVI (Hybrid Approximate Vector Index)**
-
-**本プロジェクトのために、Geminiとの対話の中で考案された独自の検索アーキテクチャです。** 速度、精度、そして柔軟な検索体験をクライアントサイドで実現するために設計されています。
-
-#### **ステージ1: 候補選択 (Multi-Probe LSH)**
-
-- **アルゴリズム:** マルチプローブLSH（Locality-Sensitive Hashing）を採用。
-- **動作:** クエリベクトルから生成したハッシュと完全に一致する候補だけでなく、ハミング距離が1以内の「近傍ハッシュ」が格納されたバケットからも候補を探索します。
-- **利点:** これにより、LSHの高速性を維持しつつ、「惜しくもハッシュが少しだけ違った」類似画像を拾い上げる網羅性の高い検索を実現しています。
-
-#### **ステージ2: 最終ランキング (Hybrid Parallel Computation)**
-
-LSHで絞り込んだ数万件の候補ベクトルから、最終的なトップk件を決定する、最も計算負荷の高い処理です。
-
-1.  **候補ベクトルの読み込み (CPU):** 候補IDに基づき、IndexedDBからベクトルデータをCPUメモリに読み込みます。
-2.  **類似度計算 (GPU / CPU):**
-    -   **WebGPU (優先):** 類似度計算（ユークリッド距離）をGPUにオフロードし、数万件の計算を超並列で実行します。これにより、圧倒的な速度性能を発揮します。
-    -   **Web Worker (フォールバック):** WebGPUが利用できない環境では、CPUのマルチコアを最大限に活用するWeb Workerでの並列計算に自動で切り替わり、UIのフリーズを防ぎます。
+- **Frontend:** Vanilla JavaScript, HTML, CSS
+  - The `app` directory is structured as a Node.js project managed with `npm`.
+  - `esbuild` is used to bundle JavaScript modules and WGSL shaders.
+- **Web Server:** Node.js + Express
+  - A custom server that adds the necessary headers for WebGPU and serves only essential files like `index.html` and the `dist` folder.
+- **Machine Learning Model:** DINOv3-convnext-tiny (ONNX format)
+- **Inference Engine:** ONNX Runtime for Web (WebGPU / WASM)
+- **Storage:** IndexedDB
+  - Stores all feature vectors and the LSH index for HAVI.
+- **Indexing Pipeline:**
+  - **Sequential Batch Processing:** A stable, sequential batch processing method has been established that can handle large datasets without crashing, designed for a smooth user experience during dynamic updates.
 
 ---
 
-## 3. セットアップと実行方法
+### **Search Pipeline: HAVI (Hybrid Approximate Vector Index)**
 
-### 前提条件
+This is a unique search architecture developed in collaboration with Gemini specifically for this project. It is designed to achieve a balance of speed, accuracy, and a flexible search experience on the client-side.
 
-- Node.js (v18 以上推奨) および npm がインストールされていること。
+#### **Stage 1: Candidate Selection (Multi-Probe LSH)**
 
-### 実行手順
+- **Algorithm:** Employs Multi-Probe Locality-Sensitive Hashing (LSH).
+- **Operation:** It searches for candidates not only from buckets with hashes that perfectly match the query vector but also from buckets containing "neighboring hashes" within a Hamming distance of 1.
+- **Advantage:** This approach maintains the high speed of LSH while achieving a comprehensive search that can retrieve "near-miss" similar images whose hashes are slightly different.
 
-1.  **依存関係のインストール:**
-    `app`ディレクトリに移動し、必要なライブラリをインストールします。
+#### **Stage 2: Final Ranking (Hybrid Parallel Computation)**
+
+This is the most computationally intensive part of the search, determining the final top-k items from the candidate vectors.
+
+1.  **Load Candidate Vectors (CPU):** Vector data is loaded from IndexedDB into CPU memory based on candidate IDs.
+2.  **Similarity Calculation (GPU / CPU):**
+    - **WebGPU (Preferred):** Similarity calculation (Euclidean distance) is offloaded to the GPU. This allows for highly parallelized computation.
+    - **Web Worker (Fallback):** In environments where WebGPU is unavailable, it automatically switches to parallel computation using Web Workers to leverage the CPU's multi-core capabilities, preventing the UI from freezing.
+
+---
+
+## 3. Setup and Execution
+
+### Model Preparation
+
+This project uses the DINOv3 model converted to ONNX format.
+
+1.  **Install Python Dependencies:**
+    In the project root directory, install the required Python libraries.
+
+    ```bash
+    pip install -r requirements.txt
+    ```
+
+2.  **Download and Convert the Model:**
+    Manually download the DINOv3 model (https://huggingface.co/facebook/dinov3-convnext-tiny-pretrain-lvd1689m) from the Hugging Face Hub and convert it to ONNX format (FP16) for web use. Run the following script:
+
+    ```bash
+    python scripts/convert_to_onnx.py
+    ```
+
+    By default, the model placed under `./models/` will be converted and saved as `app/model_fp16.onnx`.
+
+### Prerequisites
+
+- Node.js (v20.13.1 or higher recommended) and npm must be installed.
+
+### Execution Steps
+
+1.  **Install Dependencies:**
+    Navigate to the `app` directory and install the necessary libraries.
+
     ```bash
     cd app
     npm install
     ```
 
-2.  **アプリケーションのビルド:**
-    JavaScript, WGSLシェーダー, Workerをバンドルします。コードを修正した場合は、再度このコマンドの実行が必要です。
+2.  **Build the Application:**
+    Bundle the JavaScript, WGSL shaders, and Workers. If you modify the code, you will need to run this command again.
+
     ```bash
-    # app ディレクトリ内で実行
+    # Run inside the app directory
     npm run build
     ```
 
-3.  **サーバーの起動:**
-    Node.js サーバーを起動します。
+3.  **Start the Server:**
+    Start the Node.js server.
+
     ```bash
-    # app ディレクトリ内で実行
+    # Run inside the app directory
     npm start
     ```
 
-4.  **アプリケーションへのアクセス:**
-    Web ブラウザを開き、以下のアドレスにアクセスします。
+4.  **Access the Application:**
+    Open a web browser and navigate to the following address:
     `http://localhost:8000/`
 
-## 4. 到達点
+## 4. Achievements
 
-- **最新のフロントエンド開発環境:** `npm` と `esbuild` によるモダンなビルドパイプラインを構築。
-- **セキュアなローカルサーバー:** `Express` を用いて、必要なファイルのみを配信する安全な開発サーバーを実装。
-- **安定した大規模インデックス構築:** 100万件規模のデータセットにも対応可能な、クラッシュしない逐次バッチ処理方式を確立。
-- **高性能な近似近傍探索:** Geminiとの対話から生まれた独自の **HAVI (Hybrid Approximate Vector Index)** を実装。マルチプローブLSHにより、高い網羅性と速度を両立。
-- **超高速な類似度計算:**
-  - **最終ランキング処理の類似度計算**をWebGPUにオフロードし、劇的に高速化。
-  - WebGPUが使えない環境でも、Web WorkerによるCPU並列計算へフォールバックする堅牢な設計を実現。
+- **Modern Frontend Development Environment:** A modern build pipeline was constructed using `npm` and `esbuild`.
+- **Secure Local Server:** A secure development server was implemented using `Express` to serve only necessary files.
+- **Efficient and Stable Indexing:** Established a crash-free, sequential batch processing method suitable for large datasets (e.g., 1 million items), enabling users to build and update their image index dynamically with less stress.
+- **High-Performance Approximate Nearest Neighbor Search:** Implemented the proprietary **HAVI (Hybrid Approximate Vector Index)**, developed in collaboration with Gemini, which achieves a balance of high recall and speed through Multi-Probe LSH.
+- **Accelerated Similarity Calculation:**
+  - The similarity calculation for the final ranking process is accelerated by offloading it to WebGPU.
+  - Achieved a robust design that falls back to CPU parallel computation via Web Workers in environments where WebGPU is not available.
 
-## 5. 今後の課題 (Next Steps)
+## 5. Next Steps
 
-- **UI/UX の改善**: インデックス作成中の詳細な進捗表示や、検索結果の表示方法の改善。途中で止まった場合に、次回の再開時レジュームする機能。
-- **WebGPUのさらなる活用**: 現在はCPUが担っている「候補ベクトルのIndexedDBからの読み出し」処理もGPUで扱えるよう、より高度なメモリ管理・データ配置を検討する。
-- **インデックスの共有機能:** 作成したインデックスをファイルとしてエクスポート・インポートする機能のさらなる洗練。
+- **UI/UX Improvements**: Detailed progress indicators during indexing, and improved display of search results. A resume function for interrupted indexing.
+- **Further WebGPU Utilization**: Explore advanced memory management and data layout to handle the "loading of candidate vectors from IndexedDB" process, currently handled by the CPU, on the GPU as well.
+- **Index Sharing Feature**: Further refinement of the functionality to export and import the created index as a file.

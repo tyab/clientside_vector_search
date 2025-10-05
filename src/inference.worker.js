@@ -47,7 +47,6 @@ class LSH {
 }
 
 // --- Model Constants ---
-const modelPath = "/model_fp16.onnx";
 const modelInputSize = 224;
 const mean = [0.485, 0.456, 0.406];
 const std = [0.229, 0.224, 0.225];
@@ -68,35 +67,34 @@ function log(message) {
 // --- Main Worker Logic ---
 
 self.onmessage = async (event) => {
-  const { type, files, lshParams } = event.data;
+  const { type, files, lshParams, modelPath } = event.data;
 
-  if (type === "start-indexing") {
-    try {
-      log("推論ワーカーを開始します...");
-      const lsh = LSH.fromJSON(lshParams);
+  try {
+    if (type === "start-indexing") {
+        const lsh = LSH.fromJSON(lshParams);
+        await loadModel(modelPath);
+        await processFiles(files, lsh);
+        postMessage({ type: "inference-complete" });
 
-      await loadModel();
-
-      await processFiles(files, lsh);
-
-      log("ワーカーの処理が完了しました。");
-      postMessage({ type: "inference-complete" });
-    } catch (err) {
-      log(`ワーカーでエラーが発生しました: ${err.message}`);
+    } else if (type === "start-single-inference") {
+        await loadModel(modelPath);
+        // Process the single file (passed in an array)
+        const vectors = await processFiles(files, null);
+        // Send back only the vector data, no hashes needed
+        postMessage({ type: "result", payload: vectors });
+    }
+  } catch (err) {
       console.error(err);
       postMessage({ type: "error", message: err.message });
-    }
   }
 };
 
-async function loadModel() {
+async function loadModel(modelPath) {
   if (session) return;
-  log("モデルを読み込んでいます...");
   try {
     session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ["webgpu"],
     });
-    log("WebGPUでのモデル読み込みが完了しました。");
   } catch (e) {
     log(
       `WebGPUセッション作成失敗: ${e.message}。WASMにフォールバックします...`
@@ -104,22 +102,19 @@ async function loadModel() {
     session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ["wasm"],
     });
-    log("WASMでのモデル読み込みが完了しました。");
   }
 }
 
 async function processFiles(files, lsh) {
   const totalFileCount = files.length;
   let processedCount = 0;
+  const allVectors = []; // Collect all vectors if lsh is null
 
   for (let i = 0; i < totalFileCount; i += INFERENCE_BATCH_SIZE) {
     const batchFiles = files.slice(i, i + INFERENCE_BATCH_SIZE);
     const batchSize = batchFiles.length;
-    log(
-      `[${processedCount}/${totalFileCount}] ${batchSize}枚の画像の推論バッチを開始...`
-    );
 
-    const tensorDataPromises = batchFiles.map((entry) => imageToTensor(entry));
+    const tensorDataPromises = batchFiles.map((file) => imageToTensor(file));
     const allTensorData = await Promise.all(tensorDataPromises);
 
     const inputTensor = collateTensors(allTensorData, batchSize);
@@ -129,27 +124,37 @@ async function processFiles(files, lsh) {
 
     const vectors = processInferenceOutput(outputData, batchSize, batchFiles);
 
-    const resultsToSend = [];
-    for (const vector of vectors) {
-      const hashes = lsh.getHash(vector.vector);
-      resultsToSend.push({ id: vector.id, vector: vector.vector, hashes });
+    if (lsh) {
+      const resultsToSend = [];
+      for (const vector of vectors) {
+        const hashes = lsh.getHash(vector.vector);
+        resultsToSend.push({ id: vector.id, vector: vector.vector, hashes });
+      }
+      postMessage({ type: "result", payload: resultsToSend });
+    } else {
+      // If no LSH object, just collect the vectors
+      allVectors.push(...vectors);
     }
 
-    // Send results for this batch back to the main thread
-    postMessage({ type: "result", payload: resultsToSend });
-
     processedCount += batchSize;
-    postMessage({
-      type: "progress",
-      current: processedCount,
-      total: totalFileCount,
-    });
+    if (lsh) {
+        postMessage({
+          type: "progress",
+          current: processedCount,
+          total: totalFileCount,
+        });
+    }
+  }
+  // If we were collecting vectors (no lsh), return them now.
+  if (!lsh) {
+      return allVectors;
   }
 }
 
 // --- Image & Tensor Processing ---
 
 async function imageToTensor(file) {
+  // This function now correctly assumes 'file' is a File object, not a path string.
   const imageBitmap = await createImageBitmap(file);
   const canvas = new OffscreenCanvas(modelInputSize, modelInputSize);
   const ctx = canvas.getContext("2d");

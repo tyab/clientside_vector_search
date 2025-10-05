@@ -1,0 +1,17 @@
+{
+  "name": "havi",
+  "version": "0.1.0",
+  "description": "A library for client side vector search.",
+  "main": "src/index.js",
+  "license": "MIT",
+  "author": "Toshiharu Yabe <yabe.toshiharu@gmail.com>",
+  "dependencies": {
+    "lru-cache": "^11.2.2",
+    "onnxruntime-web": "^1.23.0",
+    "pako": "^2.1.0"
+  },
+  "devDependencies": {
+    "@types/pako": "^2.0.4",
+    "esbuild": "^0.21.5"
+  }
+}

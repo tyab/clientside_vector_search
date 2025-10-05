@@ -148,7 +148,6 @@ export async function buildAsyncBuckets(
     (_, i) => `table_${i}`
   );
   const db = await openDB(dbName, 1, (db) => {
-    console.log("Upgrading HAVI DB and creating object stores...");
     for (const storeName of objectStoreNames) {
       if (!db.objectStoreNames.contains(storeName)) {
         db.createObjectStore(storeName, { autoIncrement: false });
@@ -245,16 +244,20 @@ export async function buildAsyncBuckets(
 }
 
 function getNeighboringHashes(hash, distance = 1) {
-  // For now, only implement distance 1 for simplicity and performance.
-  if (distance !== 1) {
-    return [hash];
-  }
-  const neighbors = new Set([hash]);
-  for (let i = 0; i < hash.length; i++) {
-    const bit = hash[i] === "0" ? "1" : "0";
-    neighbors.add(hash.substring(0, i) + bit + hash.substring(i + 1));
-  }
-  return Array.from(neighbors);
+    let hashes = new Set([hash]);
+
+    for (let d = 0; d < distance; d++) {
+        let newHashes = new Set(hashes);
+        for (const h of hashes) {
+            for (let i = 0; i < h.length; i++) {
+                const bit = h[i] === '0' ? '1' : '0';
+                newHashes.add(h.substring(0, i) + bit + h.substring(i + 1));
+            }
+        }
+        hashes = newHashes;
+    }
+
+    return Array.from(hashes);
 }
 
 /**
@@ -286,8 +289,6 @@ export class HAVI {
 
   async search(queryVector, k, probeDistance = 1) {
     const queryHashes = this.lsh.getHash(queryVector);
-
-    console.log("Executing multi-probe LSH search...");
 
     const haviDb = await this._getHaviDB();
     const vectorDb = await this._getVectorDB();
@@ -325,12 +326,8 @@ export class HAVI {
     await Promise.all(idPromises);
 
     if (candidateIds.size === 0) {
-      console.log("Multi-probe search found no candidates.");
       return [];
     }
-    console.log(
-      `Multi-probe search found ${candidateIds.size} potential candidates.`
-    );
 
     const vectorTx = vectorDb.transaction("vectors", "readonly");
     const vectorStore = vectorTx.objectStore("vectors");
@@ -349,11 +346,10 @@ export class HAVI {
       Boolean
     );
 
-    if (candidateVectors.length === 0) return [];
+    if (candidateVectors.length === 0) {
+        return [];
+    }
 
-    console.log(
-      `Found ${candidateVectors.length} full candidate vectors. Performing k-NN search.`
-    );
     const nearest = await this._findKnnFromCandidates(
       queryVector,
       k,
@@ -363,13 +359,9 @@ export class HAVI {
     return nearest;
   }
 
-  // This method is now a router for CPU vs GPU execution.
   async _findKnnFromCandidates(queryVector, k, candidates) {
     if (navigator.gpu) {
       try {
-        console.log(
-          "WebGPU detected. Attempting GPU-based distance calculation."
-        );
         if (!this.gpu) await this._initGPU();
         return await this._findKnnFromCandidatesGPU(queryVector, k, candidates);
       } catch (error) {
@@ -385,13 +377,10 @@ export class HAVI {
     }
   }
 
-  // The Web Worker (CPU) implementation
   async _findKnnFromCandidatesCPU(queryVector, k, candidates) {
     const numWorkers = navigator.hardwareConcurrency || 4;
     const chunkSize = Math.ceil(candidates.length / numWorkers);
     const workerPromises = [];
-
-    console.log(`Using ${numWorkers} CPU workers for distance calculation.`);
 
     for (let i = 0; i < numWorkers; i++) {
       const start = i * chunkSize;

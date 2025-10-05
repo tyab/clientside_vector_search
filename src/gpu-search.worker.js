@@ -75,7 +75,6 @@ async function initGPU() {
 
         const requiredFeatures = [];
         if (adapter.features.has('shader-f16')) {
-            log("Adapter supports shader-f16. Enabling f16 mode.");
             requiredFeatures.push('shader-f16');
             useF16 = true;
         } else {
@@ -84,9 +83,7 @@ async function initGPU() {
         }
 
         device = await adapter.requestDevice({ requiredFeatures });
-        log("WebGPU device initialized");
     } catch (e) {
-        log(`GPU initialization failed: ${e.message}`);
         throw e;
     }
 }
@@ -148,15 +145,12 @@ self.onmessage = async (event) => {
     if (type === 'start-search') {
         const { queryVector, partition, vectorSize } = payload;
         const { offset, count } = partition;
-        log(`Received search task for offset ${offset}, count ${count}`);
 
         try {
             await initGPU();
             await createPipeline(vectorSize);
 
-            log(`Fetching ${count} vectors from DB...`);
             const dbItems = await getVectorsByPartition(offset, count);
-            log(`Worker for partition ${offset}-${offset+count} found ${dbItems.length} items in DB.`);
             if (dbItems.length === 0) {
                 postMessage({ type: 'search-complete', payload: { results: [] } });
                 return;
@@ -166,14 +160,12 @@ self.onmessage = async (event) => {
             let queryVectorData, dbVectorsData;
 
             if (useF16) {
-                log("Using f16 data path.");
                 queryVectorData = queryVector; // Is a Uint16Array
                 dbVectorsData = new Uint16Array(numVectors * vectorSize);
                 dbItems.forEach((item, i) => {
                     dbVectorsData.set(item.vector, i * vectorSize);
                 });
             } else {
-                log("Using f32 fallback data path.");
                 queryVectorData = Float32Array.from(queryVector);
                 dbVectorsData = new Float32Array(numVectors * vectorSize);
                 dbItems.forEach((item, i) => {
@@ -233,7 +225,6 @@ self.onmessage = async (event) => {
             localResults.sort((a, b) => b.similarity - a.similarity);
             const topKResults = localResults.slice(0, TOP_K);
 
-            log(`Found ${topKResults.length} results. Best similarity: ${topKResults[0]?.similarity.toFixed(4)}`);
             postMessage({ type: 'search-complete', payload: { results: topKResults } });
 
             readbackBuffer.unmap();
@@ -243,7 +234,6 @@ self.onmessage = async (event) => {
             readbackBuffer.destroy();
 
         } catch (err) {
-            log(`Search worker error: ${err.message}`);
             console.error(err);
             postMessage({ type: 'search-error', message: err.message });
         }

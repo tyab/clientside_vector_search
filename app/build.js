@@ -2,7 +2,9 @@ const esbuild = require('esbuild');
 const fs = require('fs');
 const path = require('path');
 
+const projectRoot = path.resolve(__dirname, '..'); // Project root
 const appDir = __dirname; // The 'app' directory
+const srcDir = path.join(projectRoot, 'src'); // The 'src' directory
 const outdir = path.join(appDir, 'dist');
 
 // Create output directory if it doesn't exist
@@ -24,30 +26,32 @@ async function build() {
   try {
     // Build the main script and worker scripts in parallel
     await Promise.all([
+      // The main script's entry point is still in 'app', esbuild will resolve dependencies
       esbuild.build({
         ...commonOptions,
         entryPoints: [path.join(appDir, 'script.js')],
         outfile: path.join(outdir, 'script.js'),
       }),
+      // Worker entry points are now in 'src'
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'inference.worker.js')],
+        entryPoints: [path.join(srcDir, 'inference.worker.js')],
         outfile: path.join(outdir, 'inference.worker.js'),
       }),
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'db.worker.js')],
+        entryPoints: [path.join(srcDir, 'db.worker.js')],
         outfile: path.join(outdir, 'db.worker.js'),
       }),
       esbuild.build({
         ...commonOptions,
-        entryPoints: [path.join(appDir, 'distance.worker.js')],
+        entryPoints: [path.join(srcDir, 'distance.worker.js')],
         outfile: path.join(outdir, 'distance.worker.js'),
       }),
     ]);
 
-    // --- Copy ONNX WASM files ---
-    const onnxDistPath = path.join(appDir, 'node_modules', 'onnxruntime-web', 'dist');
+    // --- Copy ONNX WASM files from the root node_modules ---
+    const onnxDistPath = path.join(projectRoot, 'node_modules', 'onnxruntime-web', 'dist');
     const filesToCopy = fs.readdirSync(onnxDistPath).filter(
       f => f.endsWith('.wasm') || f.endsWith('.mjs')
     );

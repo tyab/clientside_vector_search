@@ -1,7 +1,7 @@
 {
-  "name": "dinov3-vector-search",
+  "name": "client-side-vector-search-example",
   "version": "1.0.0",
-  "description": "Vector search application using DinoV3.",
+  "description": "Example application for havi.",
   "main": "script.js",
   "scripts": {
     "build": "node build.js",
@@ -9,15 +9,8 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
-    "express": "^5.1.0",
-    "lru-cache": "^11.2.2",
-    "onnxruntime-web": "^1.23.0",
-    "pako": "^2.1.0"
-  },
-  "devDependencies": {
-    "@types/pako": "^2.0.4",
-    "esbuild": "^0.21.5"
+    "express": "^5.1.0"
   }
 }
