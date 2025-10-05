@@ -1,7 +1,7 @@
 {
   "name": "dinov3-vector-search",
   "version": "1.0.0",
-  "description": "Vector search application using DinoV3 and MeMemo.",
+  "description": "Vector search application using DinoV3.",
   "main": "script.js",
   "scripts": {
     "build": "node build.js",
@@ -12,9 +12,7 @@
   "license": "ISC",
   "dependencies": {
     "express": "^5.1.0",
-    "indexeddb-js": "^0.0.14",
     "lru-cache": "^11.2.2",
-    "mememo": "^0.1.0",
     "onnxruntime-web": "^1.23.0",
     "pako": "^2.1.0"
   },
