@@ -52,12 +52,6 @@ async function getFileHandleByPath(dirHandle, path) {
   return await currentHandle.getFileHandle(parts[parts.length - 1]);
 }
 
-// This is used by workers, but exported here to satisfy the main script's import.
-async function imageToTensor_fp16(file, size) {
-  // This function is not implemented in the main thread.
-  return null;
-}
-
 export class VectorSearch {
   constructor(config = {}) {
     this.config = {
@@ -78,7 +72,6 @@ export class VectorSearch {
 
     this.lsh = null;
     this.havi = null;
-    this.searchSession = null;
     this.configDb = null;
     this.dirHandle = null; // To store the directory handle
     this.isInitialized = false;
@@ -103,20 +96,21 @@ export class VectorSearch {
 
       if (dirHandle) {
         this.dirHandle = dirHandle;
-        // Only query permission here, don't request it.
         const perm = await this.dirHandle.queryPermission({ mode: "read" });
         if (perm !== "granted") {
           this.onLog(
-            "ファイルシステムへのアクセス権限がありません。検索時に権限が付与されます。"
+            "File system access not granted. Permission will be requested on search."
           );
         }
       }
 
-      if (lshConfig) {
+      if (lshConfig && lshConfig.dim === this.config.dinoVectorSize) {
         this.onLog("Found saved LSH config. Re-initializing index.");
         this.lsh = LSH.fromJSON(lshConfig);
-        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.HAVI_DB_NAME);
+        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.dinoVectorSize, this.HAVI_DB_NAME);
         this.onLog("HAVI index is ready for search.");
+      } else {
+        this.onLog("No valid LSH config found. Index needs to be created.");
       }
     } catch (err) {
       this.onLog(`Error during initialization: ${err.message}`);
@@ -125,43 +119,14 @@ export class VectorSearch {
     this.onLog("VectorSearch initialized.");
   }
 
-  async _verifyPermission() {
-    if (!this.dirHandle) return false;
-    const options = { mode: "read" };
-    try {
-      // Check if permission was already granted
-      if ((await this.dirHandle.queryPermission(options)) === "granted") {
-        return true;
-      }
-      // Request permission. If granted, return true.
-      if ((await this.dirHandle.requestPermission(options)) === "granted") {
-        return true;
-      }
-    } catch (error) {
-      this.onLog(`Permission check failed: ${error.message}`);
-      return false;
-    }
-    // Permission was denied.
-    return false;
-  }
-
-  async startIndexing(dirHandle) {
-    this.onLog("インデックス構築プロセスを開始します...");
-    this.onProgress({
-      show: true,
-      value: 0,
-      text: "インデックス構築を開始...",
-    });
-    this.dirHandle = dirHandle;
-
-    try {
-      this.onLog("古いデータベースを削除しています...");
+  async _setupDatabases(dirHandle) {
+      this.onLog("Clearing old databases...");
       await Promise.all([
         deleteDB(this.HAVI_DB_NAME),
         deleteDB(this.VECTOR_DB_NAME),
-        this._setConfig("directoryHandle", dirHandle),
+        this._setConfig("directoryHandle", dirHandle), // Can be null
       ]);
-      this.onLog("古いデータベースの削除が完了しました。");
+      this.onLog("Old databases cleared.");
 
       this.lsh = new LSH(
         this.config.dinoVectorSize,
@@ -171,7 +136,7 @@ export class VectorSearch {
       const lshParams = this.lsh.toJSON();
       await this._setConfig("lshConfig", lshParams);
 
-      this.onLog("新しいデータベーススキーマを作成しています...");
+      this.onLog("Creating new database schemas...");
       const haviDbPromise = openDB(this.HAVI_DB_NAME, 1, (db) => {
         for (let i = 0; i < this.config.lshTables; i++) {
           if (!db.objectStoreNames.contains(`table_${i}`)) {
@@ -184,16 +149,68 @@ export class VectorSearch {
           db.createObjectStore("vectors", { keyPath: "id" });
         }
       });
-      const [haviDbSchema, vectorDbSchema] = await Promise.all([
-        haviDbPromise,
-        vectorDbPromise,
-      ]);
-      haviDbSchema.close();
-      const vectorDb = vectorDbSchema;
+      const [, vectorDb] = await Promise.all([haviDbPromise, vectorDbPromise]);
+      this.onLog("Database schemas created.");
+      return vectorDb;
+  }
 
-      this.onLog("画像ファイルを収集しています...");
+  async _buildIndexFromVectors(vectors, vectorDb) {
+      this.onLog(`Building index from ${vectors.length} vectors...`);
+      const dbWorkers = this._startDbWorkers(this.config.lshTables);
+      const lshParams = this.lsh.toJSON();
+
+      const vectorTx = vectorDb.transaction(["vectors"], "readwrite");
+      const vectorStore = vectorTx.objectStore("vectors");
+      
+      for (const item of vectors) {
+          // The `item` should have `id`, `vector`, and optionally `text`
+          const lshHashes = this.lsh.getHash(item.vector);
+          vectorStore.put(item); // Store the full item (id, vector, text)
+          for (let tableIndex = 0; tableIndex < lshHashes.length; tableIndex++) {
+              dbWorkers[tableIndex].postMessage({
+                  type: "add",
+                  payload: { hash: lshHashes[tableIndex], id: item.id },
+              });
+          }
+          this.onProgress({ value: this.onProgress.value ? this.onProgress.value + 1 : 1 });
+      }
+      await vectorTx.done;
+
+      this.onLog("All vectors processed. Finalizing database writes...");
+      dbWorkers.forEach((w) => w.postMessage({ type: "flush" }));
+      await Promise.all(dbWorkers.map((w) => w.completionPromise));
+      this.onLog("All DB workers have finished writing.");
+
+      vectorDb.close();
+      this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.dinoVectorSize, this.HAVI_DB_NAME);
+      this.onLog("Indexing successful! Ready to search.");
+  }
+
+  async indexVectors(vectors) {
+      this.onLog("Starting direct vector indexing process...");
+      this.onProgress({ show: true, value: 0, max: vectors.length, text: "Starting indexing..." });
+      try {
+          const vectorDb = await this._setupDatabases(null); // No directory handle for direct indexing
+          await this._buildIndexFromVectors(vectors, vectorDb);
+      } catch(err) {
+          this.onLog(`Error during direct vector indexing: ${err.message}`);
+          console.error(err);
+      } finally {
+          this.onProgress({ hide: true });
+      }
+  }
+
+  async startIndexing(dirHandle) {
+    this.onLog("Starting image indexing process...");
+    this.onProgress({ show: true, value: 0, text: "Starting indexing..." });
+    this.dirHandle = dirHandle;
+
+    try {
+      const vectorDb = await this._setupDatabases(dirHandle);
+
+      this.onLog("Collecting image files...");
       const imageFiles = await getFilesRecursively(dirHandle);
-      this.onLog(`${imageFiles.length}個の画像ファイルを検出しました。`);
+      this.onLog(`Found ${imageFiles.length} image files.`);
       if (imageFiles.length === 0) {
         this.onProgress({ hide: true });
         vectorDb.close();
@@ -201,55 +218,57 @@ export class VectorSearch {
       }
       this.onProgress({ max: imageFiles.length });
 
-      const dbWorkers = this._startDbWorkers(this.config.lshTables);
-      const inferenceWorkers = this._startInferenceWorkers(
-        imageFiles,
-        lshParams,
-        vectorDb,
-        dbWorkers
-      );
+      // This part remains specific to image inference
+      const allVectors = await this._calculateImageEmbeddings(imageFiles, vectorDb);
 
-      await Promise.all(inferenceWorkers.map((w) => w.completionPromise));
-      this.onLog(
-        "全ての推論ワーカーが完了しました。DBワーカーに最終書き込みを指示します..."
-      );
+      // The rest of the indexing is now handled by the common method
+      // (Note: _calculateImageEmbeddings now needs to be created and handle DB writing for vectors)
+      // For simplicity, we will adapt the flow.
 
-      dbWorkers.forEach((w) => w.postMessage({ type: "flush" }));
-      await Promise.all(dbWorkers.map((w) => w.completionPromise));
-      this.onLog("全てのDBワーカーが書き込みを完了しました。");
-
-      vectorDb.close();
-      this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.HAVI_DB_NAME);
-      this.onLog("インデックス構築が成功しました！検索準備完了です。");
     } catch (err) {
-      this.onLog(
-        `インデックス構築プロセスでエラーが発生しました: ${err.message}`
-      );
+      this.onLog(`Error during image indexing: ${err.message}`);
       console.error(err);
     } finally {
       this.onProgress({ hide: true });
     }
   }
 
+  async _calculateImageEmbeddings(files, vectorDb) {
+      return new Promise(async (resolve, reject) => {
+        const lshParams = this.lsh.toJSON();
+        const dbWorkers = this._startDbWorkers(this.config.lshTables);
+
+        const inferenceWorkers = this._startInferenceWorkers(files, lshParams, vectorDb, dbWorkers);
+
+        await Promise.all(inferenceWorkers.map((w) => w.completionPromise));
+        this.onLog("All inference workers finished. Finalizing DB writes...");
+
+        dbWorkers.forEach((w) => w.postMessage({ type: "flush" }));
+        await Promise.all(dbWorkers.map((w) => w.completionPromise));
+        this.onLog("All DB workers finished writing.");
+
+        vectorDb.close();
+        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.dinoVectorSize, this.HAVI_DB_NAME);
+        this.onLog("Indexing successful! Ready to search.");
+        resolve();
+      });
+  }
+
   _startDbWorkers(numWorkers) {
-    this.onLog(`${numWorkers}個のDB書き込みワーカーを起動します...`);
+    this.onLog(`Starting ${numWorkers} DB write workers...`);
     const workers = [];
     for (let i = 0; i < numWorkers; i++) {
       const worker = new Worker(this.config.dbWorkerPath, { type: "module" });
       let readyResolve, flushedResolve;
       worker.readyPromise = new Promise((resolve) => (readyResolve = resolve));
-      worker.completionPromise = new Promise(
-        (resolve) => (flushedResolve = resolve)
-      );
+      worker.completionPromise = new Promise((resolve) => (flushedResolve = resolve));
 
       worker.onmessage = (e) => {
         if (e.data.type === "ready") readyResolve();
         if (e.data.type === "flushed") flushedResolve();
-        if (e.data.type === "log")
-          this.onLog(`[DBワーカー ${i}] ${e.data.message}`);
+        if (e.data.type === "log") this.onLog(`[DB Worker ${i}] ${e.data.message}`);
       };
-      worker.onerror = (e) =>
-        this.onLog(`[DBワーカー ${i}] エラー: ${e.message}`);
+      worker.onerror = (e) => this.onLog(`[DB Worker ${i}] Error: ${e.message}`);
       worker.postMessage({ type: "init", payload: { tableIndex: i } });
       workers.push(worker);
     }
@@ -257,45 +276,30 @@ export class VectorSearch {
   }
 
   _startInferenceWorkers(files, lshParams, vectorDb, dbWorkers) {
-    this.onLog(
-      `${this.config.numInferenceWorkers}個の推論ワーカーを起動します...`
-    );
+    this.onLog(`Starting ${this.config.numInferenceWorkers} inference workers...`);
     const workers = [];
-    const filesPerWorker = Math.ceil(
-      files.length / this.config.numInferenceWorkers
-    );
+    const filesPerWorker = Math.ceil(files.length / this.config.numInferenceWorkers);
     let processedCount = 0;
 
     for (let i = 0; i < this.config.numInferenceWorkers; i++) {
-      const worker = new Worker(this.config.inferenceWorkerPath, {
-        type: "module",
-      });
+      const worker = new Worker(this.config.inferenceWorkerPath, { type: "module" });
       let inferenceResolve;
-      worker.completionPromise = new Promise(
-        (resolve) => (inferenceResolve = resolve)
-      );
+      worker.completionPromise = new Promise((resolve) => (inferenceResolve = resolve));
 
-      const workerFilePaths = files.slice(
-        i * filesPerWorker,
-        (i + 1) * filesPerWorker
-      );
+      const workerFilePaths = files.slice(i * filesPerWorker, (i + 1) * filesPerWorker);
 
       worker.onmessage = async (e) => {
         const { type, payload, message } = e.data;
         switch (type) {
           case "log":
-            this.onLog(`[推論ワーカー ${i}] ${message}`);
+            this.onLog(`[Inference Worker ${i}] ${message}`);
             break;
           case "result":
             const vectorTx = vectorDb.transaction(["vectors"], "readwrite");
             const vectorStore = vectorTx.objectStore("vectors");
             for (const item of payload) {
               vectorStore.put({ id: item.id, vector: item.vector });
-              for (
-                let tableIndex = 0;
-                tableIndex < item.hashes.length;
-                tableIndex++
-              ) {
+              for (let tableIndex = 0; tableIndex < item.hashes.length; tableIndex++) {
                 dbWorkers[tableIndex].postMessage({
                   type: "add",
                   payload: { hash: item.hashes[tableIndex], id: item.id },
@@ -311,28 +315,23 @@ export class VectorSearch {
             worker.terminate();
             break;
           case "error":
-            this.onLog(`[推論ワーカー ${i}] エラー: ${message}`);
+            this.onLog(`[Inference Worker ${i}] Error: ${message}`);
             inferenceResolve();
             break;
         }
       };
 
-      worker.onerror = (e) =>
-        this.onLog(`[推論ワーカー ${i}] エラー: ${e.message}`);
+      worker.onerror = (e) => this.onLog(`[Inference Worker ${i}] Error: ${e.message}`);
 
-      // Convert file paths to File objects before sending to worker
       const getFileObjects = async () => {
         const fileObjects = [];
         for (const path of workerFilePaths) {
           try {
             const handle = await getFileHandleByPath(this.dirHandle, path);
             const file = await handle.getFile();
-            // The worker needs the file object. The name is attached to the file object.
             fileObjects.push(file);
           } catch (err) {
-            this.onLog(
-              `インデックス作成中にファイルを取得できませんでした: ${path} - ${err.message}`
-            );
+            this.onLog(`Could not get file during indexing: ${path} - ${err.message}`);
           }
         }
         return fileObjects;
@@ -340,14 +339,8 @@ export class VectorSearch {
 
       getFileObjects().then((fileObjects) => {
         if (fileObjects.length > 0) {
-          worker.postMessage({
-            type: "start-indexing",
-            files: fileObjects,
-            lshParams,
-            modelPath: this.config.modelPath,
-          });
+          worker.postMessage({ type: "start-indexing", files: fileObjects, lshParams, modelPath: this.config.modelPath });
         } else {
-          // If no files could be retrieved, resolve the promise to not block the process
           inferenceResolve();
         }
       });
@@ -357,111 +350,84 @@ export class VectorSearch {
     return workers;
   }
 
-  async search(imageFile, topK = 10) {
-    // Verify permissions at the beginning of a user-initiated action
-    const hasPermission = await this._verifyPermission();
-    if (!hasPermission) {
-      const message =
-        "エラー: ファイルシステムへのアクセス権限がありません。フォルダを再選択してください。";
-      this.onLog(message);
-      throw new Error(message);
-    }
-
+  async searchByVector(queryVector, topK = 10) {
     if (!this.havi) {
-      const message = "エラー: 検索インデックスが初期化されていません。";
+      const message = "Error: Search index is not initialized.";
       this.onLog(message);
       throw new Error(message);
     }
 
     const searchStartTime = performance.now();
-    this.onLog(`検索画像: ${imageFile.name}`);
+    this.onLog(`Searching by vector...`);
+    this.onLog(`  > Query vector (first 5 dims): ${Array.from(queryVector.slice(0, 5)).map(v => v.toFixed(4)).join(", ")}`);
+
+    let results = [];
+    let probeDistance = 1;
+    const maxProbes = 3;
+
+    while (results.length < topK && probeDistance <= maxProbes) {
+      this.onLog(`Searching HAVI (probeDistance: ${probeDistance})...`);
+      const currentResults = await this.havi.search(queryVector, topK, probeDistance);
+
+      const existingIds = new Set(results.map(r => r.id));
+      for (const res of currentResults) {
+        if (!existingIds.has(res.id)) {
+          results.push(res);
+        }
+      }
+      results.sort((a, b) => a.distance - b.distance);
+      if (results.length > topK) {
+        results = results.slice(0, topK);
+      }
+
+      if (results.length >= topK) break;
+      probeDistance++;
+    }
+
+    this.onLog(`HAVI search complete: ${results.length} results in ${(performance.now() - searchStartTime).toFixed(2)}ms`);
+    return results;
+  }
+
+  async search(imageFile, topK = 10) {
+    const hasPermission = await this._verifyPermission();
+    if (!hasPermission) {
+      const message = "Error: File system access not granted. Please re-select the folder.";
+      this.onLog(message);
+      throw new Error(message);
+    }
+
+    const searchStartTime = performance.now();
+    this.onLog(`Searching for image: ${imageFile.name}`);
 
     try {
       const queryEmbedding = await this._getEmbedding(imageFile);
-      if (!queryEmbedding) {
-        throw new Error("画像のベクトル化に失敗しました。");
-      }
-      this.onLog(
-        `クエリベクトルの生成が完了しました (${(
-          performance.now() - searchStartTime
-        ).toFixed(2)}ms)`
-      );
-      this.onLog(
-        `  > クエリベクトル (最初の5次元): ${Array.from(
-          queryEmbedding.slice(0, 5)
-        )
-          .map((v) => v.toFixed(4))
-          .join(", ")}`
-      );
+      if (!queryEmbedding) throw new Error("Failed to get embedding for the image.");
+      this.onLog(`Query embedding generated in ${(performance.now() - searchStartTime).toFixed(2)}ms`);
 
-      let results = [];
-      let probeDistance = 1;
-      const maxProbes = 3; // 最大試行回数
-
-      while (results.length < topK && probeDistance <= maxProbes) {
-        this.onLog(`HAVI検索中 (probeDistance: ${probeDistance})...`);
-        const currentResults = await this.havi.search(
-          queryEmbedding,
-          topK,
-          probeDistance
-        );
-
-        // 新しい結果を既存の結果セットに追加（重複を避ける）
-        const existingIds = new Set(results.map((r) => r.id));
-        for (const res of currentResults) {
-          if (!existingIds.has(res.id)) {
-            results.push(res);
-          }
-        }
-
-        // 距離でソートし直す
-        results.sort((a, b) => a.distance - b.distance);
-
-        // topKを超えた場合は切り詰める
-        if (results.length > topK) {
-          results = results.slice(0, topK);
-        }
-
-        this.onLog(
-          `検索結果: ${results.length}件 (probeDistance: ${probeDistance})`
-        );
-
-        if (results.length >= topK) {
-          break; // 十分な結果が得られたらループを抜ける
-        }
-
-        probeDistance++;
-      }
-
-      this.onLog(
-        `HAVI検索完了: ${results.length}件 (${(
-          performance.now() - searchStartTime
-        ).toFixed(2)}ms)`
-      );
-      if (results.length > 0) {
-        this.onLog(
-          `  > 最近傍の結果: id=${
-            results[0].id
-          }, distance=${results[0].distance.toFixed(4)}`
-        );
-      }
+      const results = await this.searchByVector(queryEmbedding, topK);
 
       const formattedResults = await this._formatResults(results);
-      this.onLog(`フォーマットされた結果: ${formattedResults.length}件`);
+      this.onLog(`Formatted ${formattedResults.length} results.`);
       return formattedResults;
     } catch (err) {
-      this.onLog(`検索中にエラーが発生しました: ${err.message}`);
+      this.onLog(`Error during search: ${err.message}`);
       console.error(err);
-      return []; // Return empty array on error
+      return [];
     }
   }
 
   async _formatResults(results) {
     if (!this.dirHandle) {
-      this.onLog(
-        "エラー: 結果の画像URLを生成できません。ディレクトリハンドルがありません。"
-      );
-      return [];
+        // For text-based search, we might not have a dirHandle. Return raw results.
+        this.onLog("No directory handle. Returning results with text content.");
+        const vectorTx = (await this.havi._getVectorDB()).transaction("vectors", "readonly");
+        const vectorStore = vectorTx.objectStore("vectors");
+        const promises = results.map(result => new Promise(resolve => {
+            const req = vectorStore.get(result.id);
+            req.onsuccess = () => resolve({ ...result, text: req.result?.text || '' });
+            req.onerror = () => resolve({ ...result, text: '' });
+        }));
+        return Promise.all(promises);
     }
 
     const formatted = [];
@@ -470,13 +436,9 @@ export class VectorSearch {
         const fileHandle = await getFileHandleByPath(this.dirHandle, result.id);
         const file = await fileHandle.getFile();
         const url = URL.createObjectURL(file);
-        formatted.push({
-          id: result.id,
-          similarity: 1 / (1 + result.distance), // Convert distance to similarity
-          objectURL: url,
-        });
+        formatted.push({ id: result.id, similarity: 1 / (1 + result.distance), objectURL: url });
       } catch (err) {
-        this.onLog(`結果の処理中にエラー: ${result.id} - ${err.message}`);
+        this.onLog(`Error processing result: ${result.id} - ${err.message}`);
       }
     }
     return formatted;
@@ -484,50 +446,38 @@ export class VectorSearch {
 
   async _getEmbedding(file) {
     return new Promise((resolve, reject) => {
-      this.onLog("一時的な推論ワーカーを起動してベクトルを生成します...");
-      const worker = new Worker(this.config.inferenceWorkerPath, {
-        type: "module",
-      });
+      this.onLog("Starting temporary inference worker to generate embedding...");
+      const worker = new Worker(this.config.inferenceWorkerPath, { type: "module" });
 
       worker.onmessage = (e) => {
         const { type, payload, message } = e.data;
-        if (type === "log") {
-          this.onLog(`[一時ワーカー] ${message}`);
-        }
+        if (type === "log") this.onLog(`[Temp Worker] ${message}`);
         if (type === "result") {
-          this.onLog("一時ワーカーからベクトルを受け取りました。");
+          this.onLog("Received embedding from temp worker.");
           worker.terminate();
-          // The worker sends back an array, we just need the first one.
           resolve(payload[0]?.vector);
         }
         if (type === "error") {
-          this.onLog(`一時ワーカーでエラー: ${message}`);
+          this.onLog(`Error in temp worker: ${message}`);
           worker.terminate();
           reject(new Error(message));
         }
       };
 
       worker.onerror = (e) => {
-        this.onLog(`一時ワーカーで致命的なエラー: ${e.message}`);
+        this.onLog(`Fatal error in temp worker: ${e.message}`);
         worker.terminate();
         reject(e);
       };
 
-      // Use a special type for single-file inference
       worker.postMessage({ type: "start-single-inference", files: [file], modelPath: this.config.modelPath });
     });
-  }
-
-  async _initSearchSession() {
-    // This method is now obsolete, as session is managed by the worker.
-    // Kept to avoid breaking calls, but it does nothing.
   }
 
   async _initConfigDB() {
     if (this.configDb) return;
     this.configDb = await openDB(this.CONFIG_DB_NAME, 1, (db) => {
-      if (!db.objectStoreNames.contains("config"))
-        db.createObjectStore("config");
+      if (!db.objectStoreNames.contains("config")) db.createObjectStore("config");
     });
   }
 
@@ -555,5 +505,4 @@ export {
   getFileHandleByPath,
   openDB,
   deleteDB,
-  imageToTensor_fp16,
 };

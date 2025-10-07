@@ -264,10 +264,11 @@ function getNeighboringHashes(hash, distance = 1) {
  * HAVI for fast vector search in the browser.
  */
 export class HAVI {
-  constructor(lsh, vectorDbName, haviDbName = "HAVI_DB") {
+  constructor(lsh, vectorDbName, vectorSize, haviDbName = "HAVI_DB") {
     this.lsh = lsh;
     this.vectorDbName = vectorDbName;
     this.haviDbName = haviDbName;
+    this.vectorSize = vectorSize;
     this.haviDb = null;
     this.vectorDb = null;
     this.gpu = null; // To hold GPU device and pipeline
@@ -423,8 +424,13 @@ export class HAVI {
     if (!adapter) throw new Error("No GPU adapter found.");
     const device = await adapter.requestDevice();
 
+    const dynamicShaderCode = distanceShader.replace(
+      /const VECTOR_SIZE: u32 = 384u;/,
+      `const VECTOR_SIZE: u32 = ${this.vectorSize}u;`
+    );
+
     const shaderModule = device.createShaderModule({
-      code: distanceShader,
+      code: dynamicShaderCode,
     });
 
     const pipeline = device.createComputePipeline({
@@ -443,7 +449,7 @@ export class HAVI {
     const { device, pipeline } = this.gpu;
 
     const numCandidates = candidates.length;
-    const VECTOR_SIZE = 384;
+    const VECTOR_SIZE = this.vectorSize;
 
     // 1. Prepare and write data to GPU buffers
     const queryBuffer = device.createBuffer({

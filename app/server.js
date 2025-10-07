@@ -18,6 +18,11 @@ app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
+// Serve the RAG sample page
+app.get('/rag', (req, res) => {
+    res.sendFile(path.join(__dirname, 'rag.html'));
+});
+
 // Serve other required assets like css and models
 app.get('/style.css', (req, res) => {
     res.sendFile(path.join(__dirname, 'style.css'));

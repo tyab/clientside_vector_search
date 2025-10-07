@@ -1,116 +1,130 @@
-# Client-Side Image Similarity Search Engine
+# Client-Side Vector Search Engine
 
 ## 1. Project Overview
 
-This project is an advanced image similarity search engine that operates entirely on the client-side. It is designed for **efficient index building and dynamic updates** directly in the browser, minimizing user friction without any server-side processing.
+This project is a high-performance vector search engine that operates entirely on the **client-side** (in the browser). It showcases the power of modern web technologies like WebGPU, Web Workers, and IndexedDB to perform complex machine learning tasks without a server-side backend.
 
-When a user selects a local image folder, the browser reads the images, calculates feature vectors using the DINOv3 model, and builds an index in IndexedDB. For searching, it utilizes a proprietary Approximate Nearest Neighbor (ANN) search algorithm, **HAVI (Hybrid Approximate Vector Index)**, developed for this project to rapidly narrow down candidates. The final similarity scores are then computed in parallel on the GPU.
+The repository includes two main demonstrations:
 
-## 2. Architecture Overview
-
-- **Frontend:** Vanilla JavaScript, HTML, CSS
-  - The `app` directory is structured as a Node.js project managed with `npm`.
-  - `esbuild` is used to bundle JavaScript modules and WGSL shaders.
-- **Web Server:** Node.js + Express
-  - A custom server that adds the necessary headers for WebGPU and serves only essential files like `index.html` and the `dist` folder.
-- **Machine Learning Model:** DINOv3-convnext-tiny (ONNX format)
-- **Inference Engine:** ONNX Runtime for Web (WebGPU / WASM)
-- **Storage:** IndexedDB
-  - Stores all feature vectors and the LSH index for HAVI.
-- **Indexing Pipeline:**
-  - **Sequential Batch Processing:** A stable, sequential batch processing method has been established that can handle large datasets without crashing, designed for a smooth user experience during dynamic updates.
+1.  **Image Similarity Search:** Find visually similar images from a large local folder based on their content.
+2.  **RAG (Retrieval-Augmented Generation):** Perform question-answering on a large body of text by combining local vector search with a Large Language Model (LLM) like Gemini.
 
 ---
 
-### **Search Pipeline: HAVI (Hybrid Approximate Vector Index)**
+## 2. Demos
 
-This is a unique search architecture developed in collaboration with Gemini specifically for this project. It is designed to achieve a balance of speed, accuracy, and a flexible search experience on the client-side.
+### Prerequisites
 
-#### **Stage 1: Candidate Selection (Multi-Probe LSH)**
+- Node.js (v20.13.1 or higher recommended) and npm must be installed.
+- A modern web browser that supports WebGPU (e.g., Chrome, Edge).
 
-- **Algorithm:** Employs Multi-Probe Locality-Sensitive Hashing (LSH).
-- **Operation:** It searches for candidates not only from buckets with hashes that perfectly match the query vector but also from buckets containing "neighboring hashes" within a Hamming distance of 1.
-- **Advantage:** This approach maintains the high speed of LSH while achieving a comprehensive search that can retrieve "near-miss" similar images whose hashes are slightly different.
+### Initial Setup
 
-#### **Stage 2: Final Ranking (Hybrid Parallel Computation)**
+All demos run from the `app` directory. First, install the necessary dependencies.
 
-This is the most computationally intensive part of the search, determining the final top-k items from the candidate vectors.
+```bash
+# Navigate to the app directory
+cd app
 
-1.  **Load Candidate Vectors (CPU):** Vector data is loaded from IndexedDB into CPU memory based on candidate IDs.
-2.  **Similarity Calculation (GPU / CPU):**
-    - **WebGPU (Preferred):** Similarity calculation (Euclidean distance) is offloaded to the GPU. This allows for highly parallelized computation.
-    - **Web Worker (Fallback):** In environments where WebGPU is unavailable, it automatically switches to parallel computation using Web Workers to leverage the CPU's multi-core capabilities, preventing the UI from freezing.
+# Install dependencies
+npm install
+```
 
----
+### Demo 1: Image Similarity Search
 
-## 3. Setup and Execution
+This demo calculates feature vectors from a local image folder using the DINOv3 model and builds a searchable index in the browser. It uses a custom Approximate Nearest Neighbor (ANN) algorithm, **HAVI (Hybrid Approximate Vector Index)** – originally proposed by Gemini and developed collaboratively – to find similar images instantly.
 
-### Model Preparation
+#### Model Preparation
 
-This project uses the DINOv3 model converted to ONNX format.
+This demo requires a DINOv3 model in ONNX format.
 
 1.  **Install Python Dependencies:**
-    In the project root directory, install the required Python libraries.
+    In the **project root** directory, install the required Python libraries.
 
     ```bash
     pip install -r requirements.txt
     ```
 
 2.  **Download and Convert the Model:**
-    Manually download the DINOv3 model (https://huggingface.co/facebook/dinov3-convnext-tiny-pretrain-lvd1689m) from the Hugging Face Hub and convert it to ONNX format (FP16) for web use. Run the following script:
-
+    Download the DINOv3 model from Hugging Face and run the conversion script.
     ```bash
+    # Run from the project root directory
     python scripts/convert_to_onnx.py
     ```
+    This will convert the model and save it as `app/model_fp16.onnx`.
 
-    By default, the model placed under `./models/` will be converted and saved as `app/model_fp16.onnx`.
+#### Running the Demo
 
-### Prerequisites
-
-- Node.js (v20.13.1 or higher recommended) and npm must be installed.
-
-### Execution Steps
-
-1.  **Install Dependencies:**
-    Navigate to the `app` directory and install the necessary libraries.
-
-    ```bash
-    cd app
-    npm install
-    ```
-
-2.  **Build the Application:**
-    Bundle the JavaScript, WGSL shaders, and Workers. If you modify the code, you will need to run this command again.
+1.  **Build the Application:**
+    Inside the `app` directory, run the build script. This bundles all necessary JavaScript and worker files.
 
     ```bash
     # Run inside the app directory
     npm run build
     ```
 
-3.  **Start the Server:**
-    Start the Node.js server.
+2.  **Start the Server:**
+    Start the local web server.
 
     ```bash
     # Run inside the app directory
     npm start
     ```
 
-4.  **Access the Application:**
-    Open a web browser and navigate to the following address:
-    `http://localhost:8000/`
+3.  **Access the Application:**
+    Open a web browser and navigate to:
+    > `http://localhost:8000/`
 
-## 4. Achievements
+---
 
-- **Modern Frontend Development Environment:** A modern build pipeline was constructed using `npm` and `esbuild`.
-- **Secure Local Server:** A secure development server was implemented using `Express` to serve only necessary files.
-- **Efficient and Stable Indexing:** Established a crash-free, sequential batch processing method suitable for large datasets (e.g., 1 million items), enabling users to build and update their image index dynamically with less stress.
-- **High-Performance Approximate Nearest Neighbor Search:** Implemented the proprietary **HAVI (Hybrid Approximate Vector Index)**, developed in collaboration with Gemini, which achieves a balance of high recall and speed through Multi-Probe LSH.
-- **Accelerated Similarity Calculation:**
-  - The similarity calculation for the final ranking process is accelerated by offloading it to WebGPU.
-  - Achieved a robust design that falls back to CPU parallel computation via Web Workers in environments where WebGPU is not available.
+### Demo 2: RAG (Retrieval-Augmented Generation)
+
+This demo implements a full client-side RAG pipeline. It takes a large body of text, creates a vector index in the browser using a text embedding model, and uses it to find relevant context to answer user questions via the Gemini API.
+
+#### Running the Demo
+
+This demo shares the same build process and server as the Image Similarity Search demo.
+
+1.  **Build and Start the Server:**
+    If you haven't already, follow the "Initial Setup", "Build the Application", and "Start the Server" steps from Demo 1.
+
+2.  **Access the Application:**
+    Open a web browser and navigate to:
+    > `http://localhost:8000/rag`
+
+#### How to Use
+
+1.  **Provide Knowledge Base:** Paste a large body of text (e.g., a Wikipedia article) into the first text area.
+2.  **Create Index:** Click the "Create Index" button. The browser will download a text embedding model (`Xenova/all-MiniLM-L6-v2`), split your text into chunks, and create a searchable vector index in IndexedDB.
+3.  **Provide API Key:** Enter your Google AI (Gemini) API key.
+4.  **Ask a Question:** Ask a question related to the text you provided and click "Ask". The application will then find relevant chunks from your text, combine them with your question, and use the Gemini API to generate an answer.
+
+---
+
+## 3. Core Technologies & Architecture
+
+- **Frontend:** Vanilla JavaScript, HTML, CSS
+- **Build Tool:** `esbuild` (via `npm` scripts) for bundling modules.
+- **Web Server:** Node.js + Express (serves static files with required security headers for WebGPU/WASM).
+- **ML Models:**
+  - **Image:** DINOv3-convnext-tiny (ONNX)
+  - **Text:** `Xenova/all-MiniLM-L6-v2` (ONNX)
+- **Inference Engine:** ONNX Runtime for Web (with WebGPU and WASM backends).
+- **Storage:** IndexedDB for storing all feature vectors and the LSH index.
+
+---
+
+## 4. Key Features & Achievements
+
+- **Efficient and Stable Indexing:** A crash-free, sequential batch processing method suitable for large datasets, enabling users to build and update their image index dynamically.
+- **High-Performance ANN Search:** Implementation of the proprietary **HAVI (Hybrid Approximate Vector Index)** – an algorithm proposed by Gemini and developed collaboratively – which achieves a balance of high recall and speed through Multi-Probe LSH.
+- **GPU-Accelerated Similarity Calculation:** The final ranking process is accelerated by offloading vector distance calculations to the GPU using WebGPU, with a fallback to CPU parallel computation via Web Workers.
+- **Modern Development Environment:** A modern build pipeline using `npm` and `esbuild`, and a secure development server using `Express`.
+
+---
 
 ## 5. Next Steps
 
 - **UI/UX Improvements**: Detailed progress indicators during indexing, and improved display of search results. A resume function for interrupted indexing.
-- **Further WebGPU Utilization**: Explore advanced memory management and data layout to handle the "loading of candidate vectors from IndexedDB" process, currently handled by the CPU, on the GPU as well.
+- **Further WebGPU Utilization**: Explore advanced memory management to handle the loading of candidate vectors from IndexedDB directly on the GPU.
 - **Index Sharing Feature**: Further refinement of the functionality to export and import the created index as a file.

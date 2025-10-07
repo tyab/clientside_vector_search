@@ -32,6 +32,12 @@ async function build() {
         entryPoints: [path.join(appDir, 'script.js')],
         outfile: path.join(outdir, 'script.js'),
       }),
+      // Build script for the RAG sample
+      esbuild.build({
+        ...commonOptions,
+        entryPoints: [path.join(srcDir, 'rag.js')],
+        outfile: path.join(outdir, 'rag.bundle.js'),
+      }),
       // Worker entry points are now in 'src'
       esbuild.build({
         ...commonOptions,
