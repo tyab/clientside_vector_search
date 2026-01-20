@@ -1,6 +1,6 @@
 
 import { test, expect, vi, describe, beforeEach } from 'vitest';
-import { VectorSearch } from './index.js';
+import { ImageVectorSearch as VectorSearch } from './index.js';
 import ort from 'onnxruntime-web';
 
 // Mock 'onnxruntime-web'
@@ -25,16 +25,26 @@ vi.mock('onnxruntime-web', async (importOriginal) => {
 });
 
 // Mock IndexedDB
-const mockDb = {};
-const mockTx = {
-    objectStore: () => ({
-        get: vi.fn().mockReturnValue({
-            set onsuccess(fn) { fn(); }
+const mockDb = {
+    transaction: vi.fn().mockReturnValue({
+        objectStore: vi.fn().mockReturnValue({
+            get: vi.fn().mockReturnValue({
+                set onsuccess(fn) { setTimeout(() => fn({ target: { result: undefined } }), 0); }, // Use timeout to mimic async/event loop if needed, but synchronous for now often works in simple mocks
+                set onerror(fn) {},
+                result: undefined
+            }),
+             put: vi.fn().mockReturnValue({
+                set onsuccess(fn) { fn(); },
+                set onerror(fn) {},
+             })
         }),
-        put: vi.fn(),
+        set oncomplete(fn) { fn(); },
+        set onerror(fn) {},
     }),
-    set oncomplete(fn) { fn(); },
-    set onerror(fn) {},
+    objectStoreNames: {
+        contains: vi.fn().mockReturnValue(true)
+    },
+    createObjectStore: vi.fn(),
 };
 
 const mockIndexedDB = {
@@ -42,7 +52,10 @@ const mockIndexedDB = {
     set onsuccess(fn) {
       fn({ target: { result: mockDb } });
     },
-    set onupgradeneeded(fn) {},
+    set onupgradeneeded(fn) {
+        // Simulate upgrade needed if we want to test schema creation
+        // fn({ target: { result: mockDb } });
+    },
     set onerror(fn) {},
   })),
   deleteDatabase: vi.fn(() => ({

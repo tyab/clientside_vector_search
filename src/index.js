@@ -52,20 +52,21 @@ async function getFileHandleByPath(dirHandle, path) {
   return await currentHandle.getFileHandle(parts[parts.length - 1]);
 }
 
-export class VectorSearch {
+export class VectorDatabase {
   constructor(config = {}) {
     this.config = {
-      modelPath: "/model_fp16.onnx",
       wasmPaths: "/dist/",
-      modelInputSize: 224,
-      dinoVectorSize: 384,
+      vectorSize: 384, // Renamed from dinoVectorSize
       lshTables: 8,
       lshHashes: 16,
-      numInferenceWorkers: 2,
       dbWorkerPath: "dist/db.worker.js",
-      inferenceWorkerPath: "dist/inference.worker.js",
       ...config,
     };
+
+    // Backward compatibility for dinoVectorSize
+    if (config.dinoVectorSize) {
+        this.config.vectorSize = config.dinoVectorSize;
+    }
 
     this.onLog = config.onLog || console.log;
     this.onProgress = config.onProgress || ((p) => {});
@@ -73,41 +74,30 @@ export class VectorSearch {
     this.lsh = null;
     this.havi = null;
     this.configDb = null;
-    this.dirHandle = null; // To store the directory handle
     this.isInitialized = false;
 
     this.CONFIG_DB_NAME = "VectorSearchConfigDB";
-    this.VECTOR_DB_NAME = "ImageVectorDB";
+    this.VECTOR_DB_NAME = "ImageVectorDB"; // Keeping name for compatibility, or make configurable
     this.HAVI_DB_NAME = "HAVI_DB";
 
-    this.onLog("VectorSearch instance created.");
+    if (config.vectorDbName) this.VECTOR_DB_NAME = config.vectorDbName;
+    if (config.haviDbName) this.HAVI_DB_NAME = config.haviDbName;
+
+    this.onLog("VectorDatabase instance created.");
   }
 
   async init() {
-    this.onLog("VectorSearch is initializing...");
+    this.onLog("VectorDatabase is initializing...");
     ort.env.wasm.wasmPaths = this.config.wasmPaths;
     await this._initConfigDB();
 
     try {
-      const [lshConfig, dirHandle] = await Promise.all([
-        this._getConfig("lshConfig"),
-        this._getConfig("directoryHandle"),
-      ]);
+      const lshConfig = await this._getConfig("lshConfig");
 
-      if (dirHandle) {
-        this.dirHandle = dirHandle;
-        const perm = await this.dirHandle.queryPermission({ mode: "read" });
-        if (perm !== "granted") {
-          this.onLog(
-            "File system access not granted. Permission will be requested on search."
-          );
-        }
-      }
-
-      if (lshConfig && lshConfig.dim === this.config.dinoVectorSize) {
+      if (lshConfig && lshConfig.dim === this.config.vectorSize) {
         this.onLog("Found saved LSH config. Re-initializing index.");
         this.lsh = LSH.fromJSON(lshConfig);
-        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.dinoVectorSize, this.HAVI_DB_NAME);
+        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.vectorSize, this.HAVI_DB_NAME);
         this.onLog("HAVI index is ready for search.");
       } else {
         this.onLog("No valid LSH config found. Index needs to be created.");
@@ -116,20 +106,19 @@ export class VectorSearch {
       this.onLog(`Error during initialization: ${err.message}`);
     }
     this.isInitialized = true;
-    this.onLog("VectorSearch initialized.");
+    this.onLog("VectorDatabase initialized.");
   }
 
-  async _setupDatabases(dirHandle) {
+  async _setupDatabases() {
       this.onLog("Clearing old databases...");
       await Promise.all([
         deleteDB(this.HAVI_DB_NAME),
         deleteDB(this.VECTOR_DB_NAME),
-        this._setConfig("directoryHandle", dirHandle), // Can be null
       ]);
       this.onLog("Old databases cleared.");
 
       this.lsh = new LSH(
-        this.config.dinoVectorSize,
+        this.config.vectorSize,
         this.config.lshTables,
         this.config.lshHashes
       );
@@ -157,15 +146,13 @@ export class VectorSearch {
   async _buildIndexFromVectors(vectors, vectorDb) {
       this.onLog(`Building index from ${vectors.length} vectors...`);
       const dbWorkers = this._startDbWorkers(this.config.lshTables);
-      const lshParams = this.lsh.toJSON();
 
       const vectorTx = vectorDb.transaction(["vectors"], "readwrite");
       const vectorStore = vectorTx.objectStore("vectors");
       
       for (const item of vectors) {
-          // The `item` should have `id`, `vector`, and optionally `text`
           const lshHashes = this.lsh.getHash(item.vector);
-          vectorStore.put(item); // Store the full item (id, vector, text)
+          vectorStore.put(item);
           for (let tableIndex = 0; tableIndex < lshHashes.length; tableIndex++) {
               dbWorkers[tableIndex].postMessage({
                   type: "add",
@@ -182,7 +169,7 @@ export class VectorSearch {
       this.onLog("All DB workers have finished writing.");
 
       vectorDb.close();
-      this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.dinoVectorSize, this.HAVI_DB_NAME);
+      this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.vectorSize, this.HAVI_DB_NAME);
       this.onLog("Indexing successful! Ready to search.");
   }
 
@@ -190,7 +177,7 @@ export class VectorSearch {
       this.onLog("Starting direct vector indexing process...");
       this.onProgress({ show: true, value: 0, max: vectors.length, text: "Starting indexing..." });
       try {
-          const vectorDb = await this._setupDatabases(null); // No directory handle for direct indexing
+          const vectorDb = await this._setupDatabases();
           await this._buildIndexFromVectors(vectors, vectorDb);
       } catch(err) {
           this.onLog(`Error during direct vector indexing: ${err.message}`);
@@ -200,13 +187,150 @@ export class VectorSearch {
       }
   }
 
+  async searchByVector(queryVector, topK = 10) {
+    if (!this.havi) {
+      const message = "Error: Search index is not initialized.";
+      this.onLog(message);
+      throw new Error(message);
+    }
+
+    const searchStartTime = performance.now();
+    this.onLog(`Searching by vector...`);
+    this.onLog(`  > Query vector (first 5 dims): ${Array.from(queryVector.slice(0, 5)).map(v => v.toFixed(4)).join(", ")}`);
+
+    let results = [];
+    let probeDistance = 1;
+    const maxProbes = 3;
+
+    while (results.length < topK && probeDistance <= maxProbes) {
+      this.onLog(`Searching HAVI (probeDistance: ${probeDistance})...`);
+      const currentResults = await this.havi.search(queryVector, topK, probeDistance);
+
+      const existingIds = new Set(results.map(r => r.id));
+      for (const res of currentResults) {
+        if (!existingIds.has(res.id)) {
+          results.push(res);
+        }
+      }
+      results.sort((a, b) => a.distance - b.distance);
+      if (results.length > topK) {
+        results = results.slice(0, topK);
+      }
+
+      if (results.length >= topK) break;
+      probeDistance++;
+    }
+
+    this.onLog(`HAVI search complete: ${results.length} results in ${(performance.now() - searchStartTime).toFixed(2)}ms`);
+    return results;
+  }
+
+  // Generic search function that can be overridden or used with text hydration
+  async search(query, topK = 10) {
+      // If query is vector, call searchByVector
+      if (Array.isArray(query) || query instanceof Float32Array) {
+          const rawResults = await this.searchByVector(query, topK);
+          return this._formatResults(rawResults);
+      }
+      throw new Error("Search query must be a vector in VectorDatabase.");
+  }
+
+  async _formatResults(results) {
+        // Base implementation: try to fetch text if available
+        this.onLog("Formatting results with text content if available.");
+        const vectorTx = (await this.havi._getVectorDB()).transaction("vectors", "readonly");
+        const vectorStore = vectorTx.objectStore("vectors");
+        const promises = results.map(result => new Promise(resolve => {
+            const req = vectorStore.get(result.id);
+            req.onsuccess = () => resolve({ ...result, text: req.result?.text || '' });
+            req.onerror = () => resolve({ ...result, text: '' });
+        }));
+        return Promise.all(promises);
+  }
+
+  _startDbWorkers(numWorkers) {
+    this.onLog(`Starting ${numWorkers} DB write workers...`);
+    const workers = [];
+    for (let i = 0; i < numWorkers; i++) {
+      const worker = new Worker(this.config.dbWorkerPath, { type: "module" });
+      let readyResolve, flushedResolve;
+      worker.readyPromise = new Promise((resolve) => (readyResolve = resolve));
+      worker.completionPromise = new Promise((resolve) => (flushedResolve = resolve));
+
+      worker.onmessage = (e) => {
+        if (e.data.type === "ready") readyResolve();
+        if (e.data.type === "flushed") flushedResolve();
+        if (e.data.type === "log") this.onLog(`[DB Worker ${i}] ${e.data.message}`);
+      };
+      worker.onerror = (e) => this.onLog(`[DB Worker ${i}] Error: ${e.message}`);
+      worker.postMessage({ type: "init", payload: { tableIndex: i } });
+      workers.push(worker);
+    }
+    return workers;
+  }
+
+  async _initConfigDB() {
+    if (this.configDb) return;
+    this.configDb = await openDB(this.CONFIG_DB_NAME, 1, (db) => {
+      if (!db.objectStoreNames.contains("config")) db.createObjectStore("config");
+    });
+  }
+
+  async _getConfig(key) {
+    return new Promise((resolve, reject) => {
+      const tx = this.configDb.transaction("config", "readonly");
+      const req = tx.objectStore("config").get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = (e) => reject(e.target.error);
+    });
+  }
+
+  async _setConfig(key, value) {
+    const tx = this.configDb.transaction("config", "readwrite");
+    await tx.objectStore("config").put(value, key);
+    return tx.done;
+  }
+}
+
+export class ImageVectorSearch extends VectorDatabase {
+  constructor(config = {}) {
+    super(config);
+    this.config = {
+        ...this.config,
+        modelPath: "/model_fp16.onnx",
+        modelInputSize: 224,
+        numInferenceWorkers: 2,
+        inferenceWorkerPath: "dist/inference.worker.js",
+        ...config
+    };
+    this.dirHandle = null;
+  }
+
+  async init() {
+      await super.init();
+      const dirHandle = await this._getConfig("directoryHandle");
+      if (dirHandle) {
+        this.dirHandle = dirHandle;
+        const perm = await this.dirHandle.queryPermission({ mode: "read" });
+        if (perm !== "granted") {
+          this.onLog(
+            "File system access not granted. Permission will be requested on search."
+          );
+        }
+      }
+  }
+
   async startIndexing(dirHandle) {
     this.onLog("Starting image indexing process...");
     this.onProgress({ show: true, value: 0, text: "Starting indexing..." });
     this.dirHandle = dirHandle;
 
+    // Save dirHandle to config
+    await this._setConfig("directoryHandle", dirHandle);
+
     try {
-      const vectorDb = await this._setupDatabases(dirHandle);
+      // Re-setup databases (clears old data)
+      const vectorDb = await this._setupDatabases();
 
       this.onLog("Collecting image files...");
       const imageFiles = await getFilesRecursively(dirHandle);
@@ -218,12 +342,7 @@ export class VectorSearch {
       }
       this.onProgress({ max: imageFiles.length });
 
-      // This part remains specific to image inference
-      const allVectors = await this._calculateImageEmbeddings(imageFiles, vectorDb);
-
-      // The rest of the indexing is now handled by the common method
-      // (Note: _calculateImageEmbeddings now needs to be created and handle DB writing for vectors)
-      // For simplicity, we will adapt the flow.
+      await this._calculateImageEmbeddings(imageFiles, vectorDb);
 
     } catch (err) {
       this.onLog(`Error during image indexing: ${err.message}`);
@@ -248,31 +367,10 @@ export class VectorSearch {
         this.onLog("All DB workers finished writing.");
 
         vectorDb.close();
-        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.dinoVectorSize, this.HAVI_DB_NAME);
+        this.havi = new HAVI(this.lsh, this.VECTOR_DB_NAME, this.config.vectorSize, this.HAVI_DB_NAME);
         this.onLog("Indexing successful! Ready to search.");
         resolve();
       });
-  }
-
-  _startDbWorkers(numWorkers) {
-    this.onLog(`Starting ${numWorkers} DB write workers...`);
-    const workers = [];
-    for (let i = 0; i < numWorkers; i++) {
-      const worker = new Worker(this.config.dbWorkerPath, { type: "module" });
-      let readyResolve, flushedResolve;
-      worker.readyPromise = new Promise((resolve) => (readyResolve = resolve));
-      worker.completionPromise = new Promise((resolve) => (flushedResolve = resolve));
-
-      worker.onmessage = (e) => {
-        if (e.data.type === "ready") readyResolve();
-        if (e.data.type === "flushed") flushedResolve();
-        if (e.data.type === "log") this.onLog(`[DB Worker ${i}] ${e.data.message}`);
-      };
-      worker.onerror = (e) => this.onLog(`[DB Worker ${i}] Error: ${e.message}`);
-      worker.postMessage({ type: "init", payload: { tableIndex: i } });
-      workers.push(worker);
-    }
-    return workers;
   }
 
   _startInferenceWorkers(files, lshParams, vectorDb, dbWorkers) {
@@ -350,42 +448,15 @@ export class VectorSearch {
     return workers;
   }
 
-  async searchByVector(queryVector, topK = 10) {
-    if (!this.havi) {
-      const message = "Error: Search index is not initialized.";
-      this.onLog(message);
-      throw new Error(message);
-    }
-
-    const searchStartTime = performance.now();
-    this.onLog(`Searching by vector...`);
-    this.onLog(`  > Query vector (first 5 dims): ${Array.from(queryVector.slice(0, 5)).map(v => v.toFixed(4)).join(", ")}`);
-
-    let results = [];
-    let probeDistance = 1;
-    const maxProbes = 3;
-
-    while (results.length < topK && probeDistance <= maxProbes) {
-      this.onLog(`Searching HAVI (probeDistance: ${probeDistance})...`);
-      const currentResults = await this.havi.search(queryVector, topK, probeDistance);
-
-      const existingIds = new Set(results.map(r => r.id));
-      for (const res of currentResults) {
-        if (!existingIds.has(res.id)) {
-          results.push(res);
-        }
+  async _verifyPermission() {
+      if (!this.dirHandle) return false;
+      if ((await this.dirHandle.queryPermission({ mode: "read" })) === "granted") {
+        return true;
       }
-      results.sort((a, b) => a.distance - b.distance);
-      if (results.length > topK) {
-        results = results.slice(0, topK);
+      if ((await this.dirHandle.requestPermission({ mode: "read" })) === "granted") {
+        return true;
       }
-
-      if (results.length >= topK) break;
-      probeDistance++;
-    }
-
-    this.onLog(`HAVI search complete: ${results.length} results in ${(performance.now() - searchStartTime).toFixed(2)}ms`);
-    return results;
+      return false;
   }
 
   async search(imageFile, topK = 10) {
@@ -414,34 +485,6 @@ export class VectorSearch {
       console.error(err);
       return [];
     }
-  }
-
-  async _formatResults(results) {
-    if (!this.dirHandle) {
-        // For text-based search, we might not have a dirHandle. Return raw results.
-        this.onLog("No directory handle. Returning results with text content.");
-        const vectorTx = (await this.havi._getVectorDB()).transaction("vectors", "readonly");
-        const vectorStore = vectorTx.objectStore("vectors");
-        const promises = results.map(result => new Promise(resolve => {
-            const req = vectorStore.get(result.id);
-            req.onsuccess = () => resolve({ ...result, text: req.result?.text || '' });
-            req.onerror = () => resolve({ ...result, text: '' });
-        }));
-        return Promise.all(promises);
-    }
-
-    const formatted = [];
-    for (const result of results) {
-      try {
-        const fileHandle = await getFileHandleByPath(this.dirHandle, result.id);
-        const file = await fileHandle.getFile();
-        const url = URL.createObjectURL(file);
-        formatted.push({ id: result.id, similarity: 1 / (1 + result.distance), objectURL: url });
-      } catch (err) {
-        this.onLog(`Error processing result: ${result.id} - ${err.message}`);
-      }
-    }
-    return formatted;
   }
 
   async _getEmbedding(file) {
@@ -474,30 +517,28 @@ export class VectorSearch {
     });
   }
 
-  async _initConfigDB() {
-    if (this.configDb) return;
-    this.configDb = await openDB(this.CONFIG_DB_NAME, 1, (db) => {
-      if (!db.objectStoreNames.contains("config")) db.createObjectStore("config");
-    });
-  }
-
-  async _getConfig(key) {
-    return new Promise((resolve, reject) => {
-      const tx = this.configDb.transaction("config", "readonly");
-      const req = tx.objectStore("config").get(key);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }
-
-  async _setConfig(key, value) {
-    const tx = this.configDb.transaction("config", "readwrite");
-    await tx.objectStore("config").put(value, key);
-    return tx.done;
+  async _formatResults(results) {
+    const formatted = [];
+    for (const result of results) {
+      try {
+        const fileHandle = await getFileHandleByPath(this.dirHandle, result.id);
+        const file = await fileHandle.getFile();
+        const url = URL.createObjectURL(file);
+        formatted.push({ id: result.id, similarity: 1 / (1 + result.distance), objectURL: url });
+      } catch (err) {
+        this.onLog(`Error processing result: ${result.id} - ${err.message}`);
+      }
+    }
+    return formatted;
   }
 }
 
-// Export utilities that might be needed by the UI or workers
+// For backward compatibility, we can export ImageVectorSearch as VectorSearch
+// But for this refactor, let's be clean and export both, and aliasing is up to consumer if needed.
+// Or we can assume existing code imports VectorSearch.
+// To avoid breaking existing code immediately if I miss something, I can export ImageVectorSearch as VectorSearch as well?
+// No, the plan says I will update rag.js and script.js. So I should export the new names.
+
 export {
   LSH,
   HAVI,
