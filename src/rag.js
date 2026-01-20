@@ -1,6 +1,6 @@
 import { pipeline } from '@xenova/transformers';
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { VectorSearch } from './index.js';
+import { VectorDatabase } from './index.js';
 
 // --- DOM Elements ---
 const knowledgeBaseInput = document.getElementById('knowledge-base');
@@ -15,7 +15,7 @@ const answerDiv = document.getElementById('answer');
 const logsDiv = document.getElementById('logs');
 
 // --- State & Logging ---
-let vectorSearch;
+let vectorDb;
 
 function log(message) {
     console.log(message);
@@ -93,9 +93,10 @@ async function handleIndexing() {
     log('All chunks embedded.');
 
     // 3. Index the vectors
-    log('Initializing VectorSearch...');
-    vectorSearch = new VectorSearch({
-        dinoVectorSize: 384, 
+    log('Initializing VectorDatabase...');
+    vectorDb = new VectorDatabase({
+        vectorSize: 384,
+        vectorDbName: 'RagVectorDB', // Use separate DB for RAG
         onLog: log,
         onProgress: (p) => {
             if (p.value && p.max) {
@@ -103,10 +104,10 @@ async function handleIndexing() {
             }
         }
     });
-    await vectorSearch.init();
+    await vectorDb.init();
 
     log('Building vector index in IndexedDB...');
-    await vectorSearch.indexVectors(vectors); 
+    await vectorDb.indexVectors(vectors);
     log('Indexing complete!');
 
     progressContainer.classList.add('hidden');
@@ -142,8 +143,8 @@ async function handleAskQuestion() {
 
     // 2. Search for relevant chunks
     log('Searching for relevant chunks...');
-    const rawResults = await vectorSearch.searchByVector(queryEmbedding.data, 5);
-    const results = await vectorSearch._formatResults(rawResults);
+    // Use search() which handles hydration if available, or searchByVector and then format
+    const results = await vectorDb.search(queryEmbedding.data, 5);
     log(`Found ${results.length} relevant chunks.`);
 
     // 3. Generate answer with LLM

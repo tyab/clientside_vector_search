@@ -1,5 +1,5 @@
 
-import { VectorSearch } from "../src/index.js";
+import { ImageVectorSearch } from "../src/index.js";
 
 // --- DOM Elements ---
 const indexButton = document.getElementById("index-button");
@@ -37,7 +37,7 @@ let vectorSearch;
 async function main() {
     log("アプリケーションを初期化しています...");
 
-    vectorSearch = new VectorSearch({
+    vectorSearch = new ImageVectorSearch({
         onLog: log,
         onProgress: updateProgress,
     });
